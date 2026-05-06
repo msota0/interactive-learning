@@ -43,6 +43,21 @@ export default {
           "50%":  { opacity: "1", transform: "scale(1.2) rotate(180deg)" },
           "100%": { opacity: "0", transform: "scale(0) rotate(360deg)" },
         },
+        pulseFlow: {
+          "0%":   { left: "0%",   opacity: "0",   transform: "translateY(-50%) scale(0.6)" },
+          "12%":  { opacity: "1", transform: "translateY(-50%) scale(1)" },
+          "88%":  { opacity: "1", transform: "translateY(-50%) scale(1)" },
+          "100%": { left: "100%", opacity: "0",   transform: "translateY(-50%) scale(0.6)" },
+        },
+        tokenPop: {
+          "0%":   { opacity: "0", transform: "scale(0.4)" },
+          "60%":  { opacity: "1", transform: "scale(1.2)" },
+          "100%": { opacity: "1", transform: "scale(1)" },
+        },
+        stageGlow: {
+          "0%, 100%": { boxShadow: "0 0 0 0 rgba(249, 115, 22, 0)" },
+          "50%":      { boxShadow: "0 0 0 6px rgba(249, 115, 22, 0.25)" },
+        },
       },
       animation: {
         chunkIn: "chunkIn 250ms ease-out",
@@ -51,6 +66,9 @@ export default {
         bookFloat: "bookFloat 1.4s ease-out infinite",
         wiggle: "wiggle 200ms ease-in-out",
         sparkle: "sparkle 700ms ease-out forwards",
+        pulseFlow: "pulseFlow 700ms ease-in-out forwards",
+        tokenPop: "tokenPop 280ms cubic-bezier(0.34, 1.56, 0.64, 1)",
+        stageGlow: "stageGlow 700ms ease-in-out",
       },
     },
   },
