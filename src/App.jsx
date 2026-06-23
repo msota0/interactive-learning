@@ -1,19 +1,17 @@
-import React, { useState, useMemo, useEffect, useRef, useCallback, useLayoutEffect } from "react";
+import React, { useState, useMemo, useEffect, useRef, useCallback, useLayoutEffect, useContext, createContext } from "react";
 import { createPortal } from "react-dom";
-import {
-  pipeline,
-  env,
-  TextStreamer,
-  LogitsProcessor,
-  AutoTokenizer,
-} from "@huggingface/transformers";
+// Main thread keeps ONLY the lightweight tokenizer API (used for the live
+// token-count demos). All heavy model inference runs in a Web Worker via
+// ./llmClient so it can never freeze the UI — see src/llmWorker.js.
+import { AutoTokenizer, env } from "@huggingface/transformers";
+import * as llm from "./llmClient";
 
 // Cache models in IndexedDB so the second load is instant.
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 1 — TOKENIZATION DATA
+// SECTION 1, TOKENIZATION DATA
 // ════════════════════════════════════════════════════════════════════════════
 
 const CHUNK_TABLE = {
@@ -130,7 +128,7 @@ function chunksFor(word) {
   return splitUnknown(word);
 }
 
-// Words the auto-demo cycles through — chosen because the splits are surprising.
+// Words the auto-demo cycles through, chosen because the splits are surprising.
 const DEMO_WORDS = [
   { whole: "strawberries", chunks: ["straw", "berries"] },
   { whole: "unbelievable", chunks: ["un", "believ", "able"] },
@@ -142,15 +140,15 @@ const DEMO_WORDS = [
 
 function sizeLabel(count) {
   if (count === 0)  return { emoji: "✨", desc: "type something to start" };
-  if (count <= 5)   return { emoji: "🤏", desc: "tiny — shorter than a tweet" };
-  if (count <= 15)  return { emoji: "📝", desc: "short — about a tweet" };
-  if (count <= 40)  return { emoji: "📄", desc: "medium — a short paragraph" };
-  if (count <= 100) return { emoji: "📑", desc: "long — a few paragraphs" };
-  return { emoji: "📚", desc: "very long — page-length" };
+  if (count <= 5)   return { emoji: "🤏", desc: "tiny, shorter than a tweet" };
+  if (count <= 15)  return { emoji: "📝", desc: "short, about a tweet" };
+  if (count <= 40)  return { emoji: "📄", desc: "medium, a short paragraph" };
+  if (count <= 100) return { emoji: "📑", desc: "long, a few paragraphs" };
+  return { emoji: "📚", desc: "very long, page-length" };
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 2 — NEXT-WORD PREDICTIONS
+// SECTION 2, NEXT-WORD PREDICTIONS
 // ════════════════════════════════════════════════════════════════════════════
 
 const STARTING_WORDS = ["The", "best", "part", "of", "pizza", "is", "the"];
@@ -168,13 +166,13 @@ const PREDICTIONS = {
     { word: "melting",   p: 22 },
     { word: "with",      p: 18 },
     { word: "on",        p: 15 },
-    { word: "—",         p: 10 },
+    { word: "but",       p: 10 },
   ],
   crust: [
     { word: "because",   p: 30 },
     { word: "with",      p: 25 },
     { word: "and",       p: 20 },
-    { word: "—",         p: 15 },
+    { word: "but",       p: 15 },
     { word: "that",      p: 10 },
   ],
   sauce: [
@@ -194,7 +192,7 @@ const PREDICTIONS = {
   flavor: [
     { word: "of",        p: 40 },
     { word: "that",      p: 22 },
-    { word: "—",         p: 18 },
+    { word: "but",       p: 18 },
     { word: "you",       p: 12 },
     { word: "and",       p: 8 },
   ],
@@ -252,7 +250,7 @@ const PREDICTIONS = {
     { word: ".",         p: 15 },
     { word: "and",       p: 10 },
     { word: "with",      p: 6 },
-    { word: "—",         p: 4 },
+    { word: "or",        p: 4 },
   ],
   of: [
     { word: "the",       p: 45 },
@@ -277,7 +275,7 @@ function predictionsFor(words) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 3 — CREATIVITY DIAL OUTPUTS
+// SECTION 3, CREATIVITY DIAL OUTPUTS
 // ════════════════════════════════════════════════════════════════════════════
 
 const PROMPTS = [
@@ -307,7 +305,7 @@ const CREATIVE_OUTPUTS = {
 const DIAL_LABELS = ["Boring", "Just right", "Wild"];
 const DIAL_DESCRIPTIONS = [
   "It picks the most obvious next word every time.",
-  "Mostly the obvious word — but sometimes a fun one.",
+  "Mostly the obvious word, but sometimes a fun one.",
   "It takes risks. It might pick the 50th most likely word.",
 ];
 
@@ -325,18 +323,18 @@ function distributionForDial(position) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 4 — TRAINING STAGES
+// SECTION 4, TRAINING STAGES
 // ════════════════════════════════════════════════════════════════════════════
 
 const TRAINING_STAGES = [
   { threshold: 0,
     label: "Untrained",
     output: "kfjdsl wpqe banana the the zzzqp mlrt the and",
-    note: "Random gibberish — the model has no idea what English looks like." },
+    note: "Random gibberish, the model has no idea what English looks like." },
   { threshold: 18,
     label: "Read 1 thousand sentences",
     output: "the cat the on mat the and the run jump the",
-    note: "Real words appear — but no grammar yet." },
+    note: "Real words appear, but no grammar yet." },
   { threshold: 40,
     label: "Read 100 thousand sentences",
     output: "cat sat the mat on. dog run park. the bird fly.",
@@ -368,7 +366,7 @@ function fmtSentenceCount(n) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 5 — PROMPT LAB (drag-style stacked instructions)
+// SECTION 5, PROMPT LAB (drag-style stacked instructions)
 // ════════════════════════════════════════════════════════════════════════════
 
 const LAB_QUESTIONS = [
@@ -396,7 +394,7 @@ const PERSONA_BLOCKS = [
     label: "Pirate",
     emoji: "🏴‍☠️",
     transform: (t) =>
-      "Arrr — " +
+      "Arrr, " +
       t
         .replace(/\bis\b/gi, "be")
         .replace(/\bare\b/gi, "be")
@@ -409,7 +407,7 @@ const PERSONA_BLOCKS = [
     label: "Italian Chef",
     emoji: "👨‍🍳",
     transform: (t) =>
-      "Mamma mia — " + t + " Bellissimo, just-a like nonna used to make!",
+      "Mamma mia, " + t + " Bellissimo, just-a like nonna used to make!",
   },
   {
     id: "robot",
@@ -417,7 +415,7 @@ const PERSONA_BLOCKS = [
     label: "Robot",
     emoji: "🤖",
     transform: (t) =>
-      "BEEP BOOP — " + t.replace(/\. /g, ". *WHIRR* ") + " END TRANSMISSION.",
+      "BEEP BOOP, " + t.replace(/\. /g, ". *WHIRR* ") + " END TRANSMISSION.",
   },
   {
     id: "kid",
@@ -425,7 +423,7 @@ const PERSONA_BLOCKS = [
     label: "5-year-old",
     emoji: "👶",
     transform: (t) =>
-      "Um, like — " + t.toLowerCase().replace(/\. /g, "... and... ") + " yeah!",
+      "Um, like, " + t.toLowerCase().replace(/\. /g, "... and... ") + " yeah!",
   },
   {
     id: "shakespeare",
@@ -433,7 +431,7 @@ const PERSONA_BLOCKS = [
     label: "Shakespeare",
     emoji: "📜",
     transform: (t) =>
-      "Hark — " +
+      "Hark, " +
       t
         .replace(/\byou\b/gi, "thou")
         .replace(/\bare\b/gi, "art")
@@ -532,30 +530,90 @@ const BLOCK_GROUPS = [
 // MAIN APP
 // ════════════════════════════════════════════════════════════════════════════
 
+const TAB_LAYOUT = {
+  beginner: [
+    { id: 1, Component: Section1Tokens },
+    { id: 2, Component: Section2Predict },
+    { id: 3, Component: Section3Creativity },
+    { id: 4, Component: Section4Training },
+  ],
+  intermediate: [
+    { id: 5, Component: Section5PromptLab },
+    { id: 6, Component: Section10MultilingualTokens },
+    { id: 7, Component: Section8BiasMuseum },
+    { id: 8, Component: Section9HallucinationLab },
+    { id: 9, Component: Section12ContextWindow },
+  ],
+  advanced: [
+    { id: 10, Component: Section7ModelRace },
+    { id: 11, Component: Section6UnderTheHood },
+    { id: 12, Component: Section11SentimentNet },
+  ],
+};
+
+function CollapsibleSection({ id, Component, openId, setOpenId }) {
+  const value = useMemo(
+    () => ({
+      open: openId === id,
+      onToggle: () => setOpenId((cur) => (cur === id ? null : id)),
+    }),
+    [openId, id, setOpenId]
+  );
+  return (
+    <SectionContext.Provider value={value}>
+      <Component />
+    </SectionContext.Provider>
+  );
+}
+
 export default function App() {
-  const [tab, setTab] = useState("basics");
+  const [tab, setTab] = useState("beginner");
+  const [openId, setOpenId] = useState(null);
 
   useEffect(() => {
+    setOpenId(null);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, [tab]);
+
+  // When a section opens, scroll its header into view so users see the expansion.
+  useEffect(() => {
+    if (openId == null) return;
+    const el = document.getElementById(`section-${openId}`);
+    if (el) {
+      // Small delay lets the layout settle after expansion.
+      setTimeout(() => {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 60);
+    }
+  }, [openId]);
+
+  const sections = TAB_LAYOUT[tab] || [];
 
   return (
     <div className="min-h-screen bg-stone-50 text-stone-800">
       <Header />
       <TabNav tab={tab} setTab={setTab} />
-      <main className="max-w-3xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-10">
-        {tab === "basics" && (
-          <>
-            <Section1Tokens />
-            <Section2Predict />
-            <Section3Creativity />
-            <Section4Training />
-            <Recap />
-          </>
+      <main className="max-w-3xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-4">
+        <p className="text-center text-xs text-stone-500 italic">
+          Click any section below to open it. Click again to close.
+        </p>
+        {sections.map((s) => (
+          <CollapsibleSection
+            key={s.id}
+            id={s.id}
+            Component={s.Component}
+            openId={openId}
+            setOpenId={setOpenId}
+          />
+        ))}
+        {tab === "beginner" && openId == null && (
+          <p className="text-center text-xs text-stone-400 italic pt-2">
+            Tip: start with <span className="font-semibold">01 Tokens</span> and work down.
+          </p>
         )}
-        {tab === "lab" && <Section5PromptLab />}
-        {tab === "hood" && <Section6UnderTheHood />}
+        {tab === "beginner" && <Recap />}
       </main>
+      <PreloadAllModels />
       <footer className="max-w-3xl mx-auto px-4 sm:px-6 pb-12 text-center text-stone-500 text-sm">
         Made to be playful, not exact. Real models are bigger and weirder.
       </footer>
@@ -565,18 +623,18 @@ export default function App() {
 
 function TabNav({ tab, setTab }) {
   const tabs = [
-    { id: "basics", label: "Basics",         emoji: "🌱" },
-    { id: "lab",    label: "Prompt Lab",     emoji: "🧪" },
-    { id: "hood",   label: "Under the Hood", emoji: "🔧" },
+    { id: "beginner",     label: "Beginner",     emoji: "🌱" },
+    { id: "intermediate", label: "Intermediate", emoji: "🧪" },
+    { id: "advanced",     label: "Advanced",     emoji: "🔬" },
   ];
   return (
     <div className="max-w-3xl mx-auto px-4 sm:px-6 mt-6 mb-2 flex justify-center">
-      <div className="inline-flex bg-stone-100 rounded-full p-1 border border-stone-200 shadow-sm">
+      <div className="inline-flex flex-wrap justify-center bg-stone-100 rounded-2xl sm:rounded-full p-1 border border-stone-200 shadow-sm gap-0.5">
         {tabs.map((t) => (
           <button
             key={t.id}
             onClick={() => setTab(t.id)}
-            className={`px-5 py-2 rounded-full text-sm font-semibold transition ${
+            className={`px-3 sm:px-4 py-2 rounded-full text-sm font-semibold transition whitespace-nowrap ${
               tab === t.id
                 ? "bg-white text-accent-deep shadow"
                 : "text-stone-500 hover:text-stone-800"
@@ -601,24 +659,63 @@ function Header() {
         How does ChatGPT <span className="text-accent">actually</span> work?
       </h1>
       <p className="mt-4 text-lg text-stone-600 max-w-xl mx-auto">
-        Drag, type, hover — every knob changes something live. No code, no math.
+        Drag, type, hover, every knob changes something live. No code, no math.
       </p>
     </header>
   );
 }
 
+const SectionContext = createContext({ open: true, onToggle: undefined });
+
 function SectionCard({ tint, number, eyebrow, title, intro, children }) {
+  const { open, onToggle } = useContext(SectionContext);
+  const collapsible = typeof onToggle === "function";
   return (
-    <section className={`rounded-3xl border ${tint} p-6 sm:p-8 shadow-sm`}>
-      <div className="flex items-baseline gap-3 mb-1">
-        <span className="text-stone-400 font-mono text-sm">0{number}</span>
-        <span className="uppercase tracking-wider text-xs text-stone-500 font-semibold">
-          {eyebrow}
-        </span>
+    <section
+      id={`section-${number}`}
+      className={`rounded-3xl border ${tint} shadow-sm transition-shadow ${
+        collapsible && !open ? "hover:shadow-md" : ""
+      }`}
+    >
+      <button
+        type="button"
+        onClick={collapsible ? onToggle : undefined}
+        disabled={!collapsible}
+        aria-expanded={open}
+        className={`w-full text-left p-6 sm:p-8 rounded-3xl ${
+          collapsible ? "cursor-pointer hover:bg-white/40 transition" : "cursor-default"
+        }`}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex-1 min-w-0">
+            <div className="flex items-baseline gap-3 mb-1">
+              <span className="text-stone-400 font-mono text-sm">
+                {String(number).padStart(2, "0")}
+              </span>
+              <span className="uppercase tracking-wider text-xs text-stone-500 font-semibold">
+                {eyebrow}
+              </span>
+            </div>
+            <h2 className="text-2xl sm:text-3xl font-bold text-stone-900 mb-3">
+              {title}
+            </h2>
+            <p className="text-stone-700 leading-relaxed">{intro}</p>
+          </div>
+          {collapsible && (
+            <span
+              aria-hidden
+              className={`flex-shrink-0 mt-1 text-stone-500 text-2xl transition-transform duration-200 ${
+                open ? "rotate-180" : ""
+              }`}
+            >
+              ▾
+            </span>
+          )}
+        </div>
+      </button>
+      <div className={`px-6 sm:px-8 pb-6 sm:pb-8 pt-2 ${open ? "" : "hidden"}`}>
+        {children}
       </div>
-      <h2 className="text-2xl sm:text-3xl font-bold text-stone-900 mb-3">{title}</h2>
-      <p className="text-stone-700 mb-6 leading-relaxed">{intro}</p>
-      {children}
     </section>
   );
 }
@@ -633,7 +730,7 @@ function Caption({ children }) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 1 — TOKENS
+// SECTION 1, TOKENS
 // ════════════════════════════════════════════════════════════════════════════
 
 function Section1Tokens() {
@@ -659,7 +756,7 @@ function Section1Tokens() {
         <>
           See how <strong>"{best}"</strong> became {bestParts} chunks (
           <span className="font-mono text-accent-deep">{parts.join(" + ")}</span>
-          )? The model never sees a whole word — it sees these pieces. Try
+          )? The model never sees a whole word, it sees these pieces. Try
           typing other long words like "unbelievable" or "pineapple."
         </>
       );
@@ -684,7 +781,7 @@ function Section1Tokens() {
       <SplittingDemo />
 
       <label className="block text-sm font-medium text-stone-600 mb-2 mt-2">
-        Now try it yourself — type any word:
+        Now try it yourself, type any word:
       </label>
       <input
         type="text"
@@ -707,7 +804,7 @@ function Section1Tokens() {
         <span className="text-sm text-stone-600 italic">{sz.desc}</span>
       </div>
 
-      {/* Chunks — each pops in with a staggered "split" animation */}
+      {/* Chunks, each pops in with a staggered "split" animation */}
       <div className="mt-5 flex flex-wrap gap-2 min-h-[3rem] items-center">
         {tokens.length === 0 && (
           <span className="text-stone-400 italic">…your chunks will appear here</span>
@@ -819,7 +916,7 @@ function DemoWord({ word }) {
       <div className="text-center text-sm text-stone-600 italic min-h-[1.5em] transition-opacity duration-300">
         {isSplit ? (
           <>
-            One word to you — but{" "}
+            One word to you, but{" "}
             <strong>{word.chunks.length} chunks</strong> to the model.
           </>
         ) : (
@@ -834,7 +931,7 @@ function DemoWord({ word }) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 2 — PREDICT (live, hover preview)
+// SECTION 2, PREDICT (live, hover preview)
 // ════════════════════════════════════════════════════════════════════════════
 
 function Section2Predict() {
@@ -852,9 +949,9 @@ function Section2Predict() {
       number={2}
       eyebrow="what it actually does"
       title="It guesses the next word, one at a time"
-      intro="Hover any guess to see what the sentence would look like. Click to add it — the next round of guesses updates instantly."
+      intro="Hover any guess to see what the sentence would look like. Click to add it, the next round of guesses updates instantly."
     >
-      {/* The growing sentence — new words pop up from below */}
+      {/* The growing sentence, new words pop up from below */}
       <div className="bg-white rounded-2xl border border-teal-200 p-5 text-xl sm:text-2xl leading-relaxed min-h-[4rem]">
         {words.map((w, i) => {
           const isNew = i >= STARTING_WORDS.length;
@@ -886,7 +983,7 @@ function Section2Predict() {
       <div className="mt-5">
         <div className="flex items-center justify-between mb-3">
           <span className="text-sm text-stone-600 font-medium">
-            ⬇ Top 5 guesses for the next word — hover or tap to preview, click to add
+            ⬇ Top 5 guesses for the next word, hover or tap to preview, click to add
           </span>
           {words.length > STARTING_WORDS.length && (
             <button
@@ -943,13 +1040,13 @@ function Section2Predict() {
         {words.length === STARTING_WORDS.length ? (
           <>
             That's the entire trick. ChatGPT does this billions of times to
-            write an essay — guess one word, add it, guess again. Bigger
+            write an essay, guess one word, add it, guess again. Bigger
             percentages mean the model thinks that word is more likely.
           </>
         ) : (
           <>
             Notice how the guesses changed? Every word you add shifts what's
-            likely next. That's why sentences hang together — every guess
+            likely next. That's why sentences hang together, every guess
             depends on what came before.
           </>
         )}
@@ -959,7 +1056,7 @@ function Section2Predict() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 3 — CREATIVITY DIAL (live)
+// SECTION 3, CREATIVITY DIAL (live)
 // ════════════════════════════════════════════════════════════════════════════
 
 function Section3Creativity() {
@@ -974,7 +1071,7 @@ function Section3Creativity() {
       number={3}
       eyebrow="how it chooses"
       title="The creativity dial"
-      intro="Same model, same question — but how 'adventurous' it's allowed to be. Drag the dial and watch the output change in real time."
+      intro="Same model, same question, but how 'adventurous' it's allowed to be. Drag the dial and watch the output change in real time."
     >
       {/* Prompt picker */}
       <div className="space-y-3">
@@ -1045,7 +1142,7 @@ function Section3Creativity() {
       {/* Live mini-viz: probability shape */}
       <div className="mt-5 p-4 rounded-2xl bg-white/70 border border-rose-200">
         <div className="text-xs uppercase tracking-wider text-stone-500 mb-3">
-          Behind the scenes — how the model would pick the next word for
+          Behind the scenes, how the model would pick the next word for
           "I love eating ___"
         </div>
         <div className="space-y-1.5">
@@ -1067,12 +1164,12 @@ function Section3Creativity() {
         <div className="mt-3 text-xs text-stone-600 italic">
           {position === 0 && "Boring: \"pizza\" wins almost every time."}
           {position === 1 && "Balanced: \"pizza\" usually wins, but the others get a real chance."}
-          {position === 2 && "Wild: the bars are nearly even — even \"octopus\" might win."}
+          {position === 2 && "Wild: the bars are nearly even, even \"octopus\" might win."}
         </div>
       </div>
 
       <Caption>
-        The dial doesn't change <em>what</em> the model knows — it changes how
+        The dial doesn't change <em>what</em> the model knows, it changes how
         often it picks the safe word vs. takes a risk. Most chatbots live in
         the middle.
       </Caption>
@@ -1081,7 +1178,7 @@ function Section3Creativity() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 4 — TRAINING (live slider)
+// SECTION 4, TRAINING (live slider)
 // ════════════════════════════════════════════════════════════════════════════
 
 function Section4Training() {
@@ -1112,7 +1209,7 @@ function Section4Training() {
       number={4}
       eyebrow="how it learned"
       title="It learned by reading the internet"
-      intro="Models start out clueless. They get good only by reading text — billions of sentences. Drag the slider to feed it more."
+      intro="Models start out clueless. They get good only by reading text, billions of sentences. Drag the slider to feed it more."
     >
       {/* Big live output */}
       <div className="bg-white rounded-2xl border-2 border-violet-200 p-5">
@@ -1185,7 +1282,7 @@ function Section4Training() {
       </div>
 
       <Caption>
-        The model itself isn't changing — it's the <em>same</em> blank slate.
+        The model itself isn't changing, it's the <em>same</em> blank slate.
         Reading more text just makes its guesses sharper. That's the whole
         difference between a tiny chatbot and ChatGPT.
       </Caption>
@@ -1243,7 +1340,7 @@ function Recap() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 5 — PROMPT LAB
+// SECTION 5, PROMPT LAB
 // ════════════════════════════════════════════════════════════════════════════
 
 function Section5PromptLab() {
@@ -1285,8 +1382,8 @@ function Section5PromptLab() {
       tint="bg-sky-50 border-sky-200"
       number={5}
       eyebrow="now you steer it"
-      title="Build a prompt — change how it behaves"
-      intro="Same model, same question. But you're going to stack instructions in front of it. Each block rewrites the answer in order — and the order matters."
+      title="Build a prompt, change how it behaves"
+      intro="Same model, same question. But you're going to stack instructions in front of it. Each block rewrites the answer in order, and the order matters."
     >
       {/* Question picker */}
       <div>
@@ -1334,7 +1431,7 @@ function Section5PromptLab() {
         <div className="bg-white rounded-2xl border-2 border-dashed border-sky-300 p-3 min-h-[5rem]">
           {stack.length === 0 ? (
             <div className="flex items-center justify-center text-stone-400 italic text-sm py-6">
-              Empty prompt — pick blocks below to start steering the model.
+              Empty prompt, pick blocks below to start steering the model.
             </div>
           ) : (
             <ol className="space-y-2">
@@ -1400,7 +1497,7 @@ function Section5PromptLab() {
               <span className="mr-1">{g.emoji}</span>
               {g.name}{" "}
               <span className="text-stone-400 italic normal-case font-normal">
-                — {g.note}
+               , {g.note}
               </span>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -1441,7 +1538,7 @@ function Section5PromptLab() {
       <Caption>
         {stack.length === 0 ? (
           <>
-            No blocks yet — that's just the model answering plain. Click
+            No blocks yet, that's just the model answering plain. Click
             anything in the palette above to start changing how it talks.
           </>
         ) : stack.length === 1 ? (
@@ -1452,7 +1549,7 @@ function Section5PromptLab() {
         ) : (
           <>
             Each block runs <em>top to bottom</em> on the answer above it. Try
-            moving the same block to the start or end with the ↑↓ buttons —
+            moving the same block to the start or end with the ↑↓ buttons,
             you'll often get a different result. That's exactly how real
             prompts work.
           </>
@@ -1463,39 +1560,41 @@ function Section5PromptLab() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 6 — UNDER THE HOOD (real HuggingFace models in the browser)
+// SECTION 6, UNDER THE HOOD (real HuggingFace models in the browser)
 // ════════════════════════════════════════════════════════════════════════════
 
+// `dtype` keeps each model in a quantized variant so it stays in budget for
+// browsers with modest RAM. Without this, transformers.js can load fp32
+// weights (e.g. Qwen 0.5B ~500 MB resident) and Chrome OOMs on the first
+// cold-load before the SW cache has helped on subsequent reloads.
 const HF_MODELS = [
   {
     id: "Xenova/distilgpt2",
     label: "DistilGPT-2",
     size: "~85 MB",
-    note: "Tiny + fast. Loose grammar — good for seeing how a small model rambles.",
+    note: "Tiny + fast base model. Loose grammar, good for seeing how a small raw-text model rambles.",
     chat: false,
-  },
-  {
-    id: "Xenova/gpt2",
-    label: "GPT-2 (small)",
-    size: "~125 MB",
-    note: "OpenAI's 2019 GPT-2. Bigger than distil; still raw text completion, no chat.",
-    chat: false,
+    dtype: "q8",
   },
   {
     id: "HuggingFaceTB/SmolLM2-135M-Instruct",
     label: "SmolLM2-135M-Instruct",
-    size: "~135 MB",
-    note: "A real instruct-tuned chat model — answers questions instead of just continuing text.",
+    size: "~110 MB",
+    note: "A real instruct-tuned chat model, answers questions instead of just continuing text.",
     chat: true,
+    dtype: "q8",
   },
   {
     id: "onnx-community/Qwen2.5-0.5B-Instruct",
     label: "Qwen2.5-0.5B-Instruct",
-    size: "~500 MB",
+    size: "~350 MB",
     note: "Best quality here. Slow first download but speaks like a real assistant.",
     chat: true,
+    dtype: "q4f16",
   },
 ];
+
+const HF_MODEL_BY_ID = Object.fromEntries(HF_MODELS.map((m) => [m.id, m]));
 
 const PARAM_INFO = {
   temperature:
@@ -1510,25 +1609,13 @@ const PARAM_INFO = {
     "How much to discourage repeating words it already said. 1.0 = no penalty. Bump it up if the model gets stuck in a loop.",
 };
 
-// Read architecture stats from a loaded model. Field names vary across model
-// families (GPT-2 vs LLaMA-style), so we try both shapes.
-function extractModelStats(pipe) {
-  const c = pipe?.model?.config || {};
-  const pick = (...keys) => keys.find((k) => c[k] != null);
-  const get = (...keys) => {
-    const k = pick(...keys);
-    return k ? c[k] : null;
-  };
-  return {
-    arch:        c.model_type || c.architectures?.[0] || "?",
-    hidden:      get("hidden_size", "n_embd", "d_model"),
-    layers:      get("num_hidden_layers", "n_layer", "num_layers"),
-    heads:       get("num_attention_heads", "n_head"),
-    kvHeads:     get("num_key_value_heads"),
-    vocab:       get("vocab_size"),
-    contextLen:  get("max_position_embeddings", "n_positions", "max_seq_length"),
-  };
-}
+// Architecture stats (hidden size, layers, heads, …) are read from the loaded
+// model inside the worker via extractModelStats() and delivered to the UI in
+// the worker's "ready" message — see src/llmWorker.js and llm.statsFor().
+
+// How many top tokens the worker surfaces per snapshot (mirrors TOP_PEEK in the
+// worker). Used here only for display copy.
+const TOP_PEEK = 8;
 
 function fmtNum(n) {
   if (n == null) return "?";
@@ -1538,158 +1625,14 @@ function fmtNum(n) {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// SamplingPipelineProcessor — disables built-in temp/top-k/top-p, applies them
-// itself, and captures a snapshot at each stage for the sampling-math viz.
-// Caller MUST set temperature=1, top_k=0, top_p=1 on the generate() call so
-// the only shaping happening is the one we do here.
-// ────────────────────────────────────────────────────────────────────────────
-
-const TOP_PEEK = 8; // how many top tokens to surface for the visualizer
-
-function topByValueDesc(data, start, vocabSize, k, decode) {
-  const top = [];
-  for (let i = 0; i < vocabSize; i++) {
-    const v = data[start + i];
-    if (top.length < k) {
-      top.push({ id: i, value: v });
-      if (top.length === k) top.sort((a, b) => a.value - b.value);
-    } else if (v > top[0].value) {
-      top[0] = { id: i, value: v };
-      top.sort((a, b) => a.value - b.value);
-    }
-  }
-  top.sort((a, b) => b.value - a.value);
-  return top.map((t) => ({ id: t.id, token: decode([t.id]), value: t.value }));
-}
-
-class SamplingPipelineProcessor extends LogitsProcessor {
-  constructor(tokenizer, getParams, onCapture) {
-    super();
-    this.tokenizer = tokenizer;
-    this.getParams = getParams; // returns {temperature, topK, topP, doSample}
-    this.onCapture = onCapture;
-  }
-
-  _call(input_ids, logits) {
-    const data = logits.data;
-    const dims = logits.dims;
-    const vocabSize = dims[dims.length - 1];
-    const start = data.length - vocabSize;
-    const decode = (ids) => this.tokenizer.decode(ids);
-    const { temperature, topK, topP, doSample } = this.getParams();
-
-    // Snapshot 1 — raw (post-repetition-penalty if enabled, but pre-temp/top-k/top-p)
-    const raw = topByValueDesc(data, start, vocabSize, TOP_PEEK, decode);
-
-    // ── apply temperature ──
-    if (doSample && temperature !== 1) {
-      const T = temperature === 0 ? 1 : temperature; // guard divide-by-zero
-      for (let i = 0; i < vocabSize; i++) data[start + i] = data[start + i] / T;
-    }
-    const afterTemp = topByValueDesc(data, start, vocabSize, TOP_PEEK, decode);
-
-    // ── apply top-K ──
-    let topKActive = doSample && topK > 0 && topK < vocabSize;
-    if (topKActive) {
-      // collect indices of top-K logits, mask the rest to -Infinity
-      const all = [];
-      for (let i = 0; i < vocabSize; i++) all.push({ id: i, value: data[start + i] });
-      all.sort((a, b) => b.value - a.value);
-      const keep = new Set();
-      for (let i = 0; i < topK; i++) keep.add(all[i].id);
-      for (let i = 0; i < vocabSize; i++) {
-        if (!keep.has(i)) data[start + i] = -Infinity;
-      }
-    }
-    const afterTopK = topByValueDesc(data, start, vocabSize, TOP_PEEK, decode);
-
-    // ── apply top-P (nucleus) ──
-    let topPActive = doSample && topP < 1;
-    if (topPActive) {
-      let max = -Infinity;
-      for (let i = 0; i < vocabSize; i++) {
-        if (data[start + i] > max) max = data[start + i];
-      }
-      const exps = new Float64Array(vocabSize);
-      let sum = 0;
-      for (let i = 0; i < vocabSize; i++) {
-        const v = data[start + i];
-        const e = isFinite(v) ? Math.exp(v - max) : 0;
-        exps[i] = e;
-        sum += e;
-      }
-      const idx = new Int32Array(vocabSize);
-      for (let i = 0; i < vocabSize; i++) idx[i] = i;
-      // partial sort by prob desc — use Array sort for simplicity
-      const sorted = Array.from(idx).sort((a, b) => exps[b] - exps[a]);
-      let cum = 0;
-      const keep = new Set();
-      for (const i of sorted) {
-        const p = exps[i] / sum;
-        if (p === 0) break;
-        keep.add(i);
-        cum += p;
-        if (cum >= topP) break;
-      }
-      for (let i = 0; i < vocabSize; i++) {
-        if (!keep.has(i)) data[start + i] = -Infinity;
-      }
-    }
-    const afterTopP = topByValueDesc(data, start, vocabSize, TOP_PEEK, decode);
-
-    // ── softmax → final probabilities the model is about to sample from ──
-    let max = -Infinity;
-    for (let i = 0; i < vocabSize; i++) {
-      if (data[start + i] > max) max = data[start + i];
-    }
-    let sum = 0;
-    for (let i = 0; i < vocabSize; i++) {
-      sum += isFinite(data[start + i]) ? Math.exp(data[start + i] - max) : 0;
-    }
-
-    // top-N probabilities
-    const finalProbs = [];
-    for (let i = 0; i < vocabSize; i++) {
-      const e = isFinite(data[start + i]) ? Math.exp(data[start + i] - max) : 0;
-      const p = e / sum;
-      if (p === 0) continue;
-      if (finalProbs.length < TOP_PEEK) {
-        finalProbs.push({ id: i, prob: p });
-        if (finalProbs.length === TOP_PEEK) finalProbs.sort((a, b) => a.prob - b.prob);
-      } else if (p > finalProbs[0].prob) {
-        finalProbs[0] = { id: i, prob: p };
-        finalProbs.sort((a, b) => a.prob - b.prob);
-      }
-    }
-    finalProbs.sort((a, b) => b.prob - a.prob);
-    const finalProbsDecoded = finalProbs.map((f) => ({
-      id: f.id,
-      token: decode([f.id]),
-      prob: f.prob,
-    }));
-
-    this.onCapture({
-      raw,
-      afterTemp,
-      afterTopK,
-      afterTopP,
-      finalProbs: finalProbsDecoded,
-      params: { temperature, topK, topP, doSample, topKActive, topPActive },
-    });
-
-    return logits;
-  }
-}
-
-// ────────────────────────────────────────────────────────────────────────────
-// Glossary + tooltip system — wrap any technical word with <Term k="..."> and
+// Glossary + tooltip system, wrap any technical word with <Term k="..."> and
 // users get a hover/tap explanation. Plain-English on purpose.
 // ────────────────────────────────────────────────────────────────────────────
 
 const GLOSSARY = {
   logits: {
     title: "Logits",
-    body: "The raw scores the model gives every token in its vocabulary before any normalization. Higher = the model prefers it more. Can be any real number — positive, negative, huge.",
+    body: "The raw scores the model gives every token in its vocabulary before any normalization. Higher = the model prefers it more. Can be any real number, positive, negative, huge.",
   },
   softmax: {
     title: "Softmax",
@@ -1697,7 +1640,7 @@ const GLOSSARY = {
   },
   temperature: {
     title: "Temperature",
-    body: "Divides every logit before softmax. Low T (e.g. 0.3) sharpens the distribution — the top choice dominates. High T (e.g. 1.5) flattens it — wilder picks become possible. T = 1 is no-op.",
+    body: "Divides every logit before softmax. Low T (e.g. 0.3) sharpens the distribution, the top choice dominates. High T (e.g. 1.5) flattens it, wilder picks become possible. T = 1 is no-op.",
   },
   topk: {
     title: "Top-K sampling",
@@ -1709,7 +1652,7 @@ const GLOSSARY = {
   },
   embeddings: {
     title: "Embeddings",
-    body: "A learned lookup table: every token id becomes a vector of numbers (often 512–4096 dims). Tokens with related meanings end up with similar vectors — that's how 'meaning' is encoded.",
+    body: "A learned lookup table: every token id becomes a vector of numbers (often 512–4096 dims). Tokens with related meanings end up with similar vectors, that's how 'meaning' is encoded.",
   },
   attention: {
     title: "Attention",
@@ -1725,7 +1668,7 @@ const GLOSSARY = {
   },
   vocab: {
     title: "Vocabulary size",
-    body: "The total number of distinct tokens the model knows. The final layer outputs one score per vocab entry — bigger vocab = more compute per generation step.",
+    body: "The total number of distinct tokens the model knows. The final layer outputs one score per vocab entry, bigger vocab = more compute per generation step.",
   },
   context: {
     title: "Context length",
@@ -1745,7 +1688,7 @@ const GLOSSARY = {
   },
   arch: {
     title: "Model architecture",
-    body: "The 'shape' of the network — e.g. 'gpt2', 'llama', 'qwen2'. Different architectures have small structural tweaks but all are transformers under the hood.",
+    body: "The 'shape' of the network, e.g. 'gpt2', 'llama', 'qwen2'. Different architectures have small structural tweaks but all are transformers under the hood.",
   },
   greedy: {
     title: "Greedy decoding",
@@ -1757,7 +1700,7 @@ const GLOSSARY = {
   },
   ninfty: {
     title: "−∞ (negative infinity)",
-    body: "After top-K or top-P cuts a token, its logit is set to −∞. Since exp(−∞) = 0, the softmax assigns it zero probability — it can never be picked.",
+    body: "After top-K or top-P cuts a token, its logit is set to −∞. Since exp(−∞) = 0, the softmax assigns it zero probability, it can never be picked.",
   },
   repPenalty: {
     title: "Repetition penalty",
@@ -1765,11 +1708,11 @@ const GLOSSARY = {
   },
   maxTokens: {
     title: "Max new tokens",
-    body: "How many tokens the model is allowed to generate before it stops. One token ≈ one chunk like the ones in Section 1 — usually a syllable or short word.",
+    body: "How many tokens the model is allowed to generate before it stops. One token ≈ one chunk like the ones in Section 1, usually a syllable or short word.",
   },
   token: {
     title: "Token",
-    body: "A chunk of text — usually a word, partial word, or punctuation mark. Models read and write in tokens, never in raw characters or whole words.",
+    body: "A chunk of text, usually a word, partial word, or punctuation mark. Models read and write in tokens, never in raw characters or whole words.",
   },
   vector: {
     title: "Vector",
@@ -1777,7 +1720,7 @@ const GLOSSARY = {
   },
   prob: {
     title: "Probability distribution",
-    body: "A set of non-negative numbers that add up to 1. After softmax, the model has one of these — each token's number is its chance of being picked.",
+    body: "A set of non-negative numbers that add up to 1. After softmax, the model has one of these, each token's number is its chance of being picked.",
   },
 };
 
@@ -1915,7 +1858,13 @@ function Term({ k, children }) {
 }
 
 function Section6UnderTheHood() {
-  const [modelIdx, setModelIdx] = useState(2); // SmolLM2 default
+  // Default to the BASE model (DistilGPT-2). This section feeds the prompt raw
+  // and visualizes pure next-token continuation, so a base completer fits best.
+  // Instruct models (SmolLM2/Qwen) tend to finish the sentence and then break
+  // character ("Here is a revised version…"); they're still selectable for
+  // comparison, but the base model gives the clean story continuation the
+  // prompt implies.
+  const [modelIdx, setModelIdx] = useState(0); // DistilGPT-2 (base) default
   const [prompt, setPrompt] = useState("Once upon a time, in a forest at the edge of");
   const [temperature, setTemperature] = useState(0.8);
   const [topP, setTopP] = useState(0.9);
@@ -1939,30 +1888,17 @@ function Section6UnderTheHood() {
   const [selectedStep, setSelectedStep] = useState(null); // index into history; null = latest
   const [latestSnapshot, setLatestSnapshot] = useState(null); // most recent capture
   const pendingSnapshotRef = useRef(null);
-  // Live params kept in a ref so the processor sees current values without re-instantiation
-  const paramsRef = useRef({ temperature: 0.8, topK: 40, topP: 0.9, doSample: true });
-
-  // Cache pipelines per model so the same model isn't re-loaded.
-  const pipelinesRef = useRef({});
+  // Holds the in-flight worker request so we can cancel it.
+  const runRef = useRef(null);
+  // Set when the user hits Stop, so we ignore any late worker events.
   const cancelRef = useRef(false);
 
   const model = HF_MODELS[modelIdx];
 
-  // Keep the param-ref in sync with sliders so the running processor reads fresh values
+  // Pull cached stats when switching models (populated by the worker after a
+  // previous run); reset the visualization either way.
   useEffect(() => {
-    paramsRef.current = {
-      temperature,
-      topK,
-      topP,
-      doSample: temperature > 0,
-    };
-  }, [temperature, topK, topP]);
-
-  // Pull stats once a model is selected & loaded
-  useEffect(() => {
-    const pipe = pipelinesRef.current[model.id];
-    if (pipe) setModelStats(extractModelStats(pipe));
-    else setModelStats(null);
+    setModelStats(llm.statsFor(model.id));
     setHistory([]);
     setSelectedStep(null);
     setLatestSnapshot(null);
@@ -1970,32 +1906,6 @@ function Section6UnderTheHood() {
     setOutput("");
     setStepCount(0);
   }, [model.id]);
-
-  const getPipeline = useCallback(async (id) => {
-    if (pipelinesRef.current[id]) return pipelinesRef.current[id];
-
-    setStatus("loading");
-    setProgress(0);
-    setProgressLabel("starting download…");
-
-    const pipe = await pipeline("text-generation", id, {
-      progress_callback: (p) => {
-        if (p.status === "progress" && p.file) {
-          const pct = Math.round((p.progress ?? 0));
-          setProgress(pct);
-          setProgressLabel(`downloading ${p.file} — ${pct}%`);
-        } else if (p.status === "ready") {
-          setProgressLabel("model ready");
-        } else if (p.status === "initiate") {
-          setProgressLabel(`fetching ${p.file ?? ""}`);
-        }
-      },
-    });
-
-    pipelinesRef.current[id] = pipe;
-    setModelStats(extractModelStats(pipe));
-    return pipe;
-  }, []);
 
   const handleGenerate = async () => {
     setError(null);
@@ -2010,24 +1920,58 @@ function Section6UnderTheHood() {
     pendingSnapshotRef.current = null;
     cancelRef.current = false;
 
-    try {
-      const pipe = await getPipeline(model.id);
-      setStatus("generating");
+    setStatus("loading");
+    setProgress(0);
+    setProgressLabel("starting…");
 
-      const input = model.chat
-        ? pipe.tokenizer.apply_chat_template(
-            [{ role: "user", content: prompt }],
-            { tokenize: false, add_generation_prompt: true }
-          )
-        : prompt;
+    const startedAt = performance.now();
+    let count = 0;
 
-      const startedAt = performance.now();
-      let count = 0;
-
-      const streamer = new TextStreamer(pipe.tokenizer, {
-        skip_prompt: true,
-        skip_special_tokens: true,
-        callback_function: (text) => {
+    // capture:true → the worker runs the sampling-math processor and streams a
+    // snapshot per step. We pair each snapshot with the next token, exactly as
+    // the old main-thread code did.
+    const run = llm.generate(
+      {
+        modelId: model.id,
+        dtype: model.dtype,
+        // This section is a raw "watch it continue your text" demo, so we feed
+        // the prompt verbatim instead of wrapping it in a chat template. Even
+        // the instruct models then literally continue the sentence (e.g.
+        // "…at the edge of" → "the woods…") rather than answering it as a
+        // question. (The Model Race section is where chat-template behavior is
+        // shown.)
+        chat: false,
+        prompt,
+        capture: true,
+        params: {
+          maxNewTokens,
+          temperature,
+          topP,
+          topK,
+          doSample: temperature > 0,
+          repetitionPenalty,
+        },
+      },
+      {
+        onProgress: (p) => {
+          if (cancelRef.current) return;
+          if (p.file) {
+            const pct = Math.round(p.progress ?? 0);
+            setProgress(pct);
+            setProgressLabel(`downloading ${p.file}, ${pct}%`);
+          }
+        },
+        onReady: (msg) => {
+          if (cancelRef.current) return;
+          if (msg.stats) setModelStats(msg.stats);
+          setStatus("generating");
+        },
+        onSnapshot: (snap) => {
+          if (cancelRef.current) return;
+          pendingSnapshotRef.current = snap;
+          setLatestSnapshot(snap);
+        },
+        onToken: (text) => {
           if (cancelRef.current) return;
           setOutput((prev) => prev + text);
           setLastToken(text);
@@ -2037,41 +1981,21 @@ function Section6UnderTheHood() {
           const seconds = (performance.now() - startedAt) / 1000;
           if (seconds > 0) setTps(count / seconds);
 
-          // Pair this chosen token with the most recent captured snapshot
           const snap = pendingSnapshotRef.current;
           pendingSnapshotRef.current = null;
-          if (snap) {
-            setHistory((h) => [...h, { token: text, snapshot: snap }]);
-          }
+          if (snap) setHistory((h) => [...h, { token: text, snapshot: snap }]);
         },
-      });
+      }
+    );
+    runRef.current = run;
 
-      const captureProcessor = new SamplingPipelineProcessor(
-        pipe.tokenizer,
-        () => paramsRef.current,
-        (snap) => {
-          if (cancelRef.current) return;
-          pendingSnapshotRef.current = snap;
-          setLatestSnapshot(snap);
-        }
-      );
-
-      await pipe(input, {
-        max_new_tokens: maxNewTokens,
-        // Built-in temp/top-k/top-p are DISABLED — our processor does the math
-        // so we can capture intermediate snapshots. Repetition penalty stays
-        // built-in (runs before us; we visualize from there).
-        temperature: 1,
-        top_p: 1,
-        top_k: 0,
-        repetition_penalty: repetitionPenalty,
-        do_sample: temperature > 0,
-        streamer,
-        logits_processor: [captureProcessor],
-      });
+    try {
+      await run.promise;
     } catch (err) {
-      console.error(err);
-      setError(err?.message || String(err));
+      if (!cancelRef.current) {
+        console.error(err);
+        setError(err?.message || String(err));
+      }
     } finally {
       setStatus("idle");
     }
@@ -2079,6 +2003,7 @@ function Section6UnderTheHood() {
 
   const handleStop = () => {
     cancelRef.current = true;
+    if (runRef.current) runRef.current.cancel();
     setStatus("idle");
   };
 
@@ -2087,10 +2012,10 @@ function Section6UnderTheHood() {
   return (
     <SectionCard
       tint="bg-stone-100 border-stone-300"
-      number={6}
+      number={11}
       eyebrow="the real thing"
-      title="Run a real model — right here in your browser"
-      intro="Everything above was a friendly simulation. This tab actually downloads a HuggingFace model into your browser and runs it locally. Pick a model, tweak the knobs, hit generate. No server, no API key — your laptop does the math."
+      title="Run a real model, right here in your browser"
+      intro="Everything above was a friendly simulation. This tab actually downloads a HuggingFace model into your browser and runs it locally. Pick a model, tweak the knobs, hit generate. No server, no API key, your laptop does the math."
     >
       {/* Model picker */}
       <div>
@@ -2100,7 +2025,7 @@ function Section6UnderTheHood() {
         <div className="grid sm:grid-cols-2 gap-2">
           {HF_MODELS.map((m, i) => {
             const selected = i === modelIdx;
-            const cached = !!pipelinesRef.current[m.id];
+            const cached = llm.isLoaded(m.id);
             return (
               <button
                 key={m.id}
@@ -2134,10 +2059,10 @@ function Section6UnderTheHood() {
         </p>
       </div>
 
-      {/* Tokenizer comparison — same text, different tokenizers */}
+      {/* Tokenizer comparison, same text, different tokenizers */}
       <div className="mt-7">
         <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
-          🔤 Tokenizer comparison — different models split your text differently
+          🔤 Tokenizer comparison, different models split your text differently
         </div>
         <TokenizerCompare models={HF_MODELS} />
       </div>
@@ -2261,7 +2186,7 @@ function Section6UnderTheHood() {
         </div>
       )}
 
-      {/* Pipeline diagram — animated stages */}
+      {/* Pipeline diagram, animated stages */}
       <div className="mt-7">
         <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
           🛠️ The pipeline (every token takes this whole trip)
@@ -2296,13 +2221,13 @@ function Section6UnderTheHood() {
             </p>
           ) : (
             <p className="text-stone-400 italic text-sm">
-              Press generate — tokens will stream in here exactly the way Section 2 promised.
+              Press generate, tokens will stream in here exactly the way Section 2 promised.
             </p>
           )}
         </div>
       </div>
 
-      {/* Token history — click any generated token to see its alternatives */}
+      {/* Token history, click any generated token to see its alternatives */}
       <div className="mt-6">
         <div className="flex items-center justify-between mb-2">
           <div className="text-xs uppercase tracking-wider text-stone-500">
@@ -2324,7 +2249,7 @@ function Section6UnderTheHood() {
         />
       </div>
 
-      {/* Probability panel — for the selected (or most-recent) step */}
+      {/* Probability panel, for the selected (or most-recent) step */}
       <div className="mt-6">
         <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
           {selectedStep != null ? (
@@ -2350,10 +2275,10 @@ function Section6UnderTheHood() {
         />
       </div>
 
-      {/* Sampling math — five-stage view of the actual transformations */}
+      {/* Sampling math, five-stage view of the actual transformations */}
       <div className="mt-6">
         <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
-          🔬 <Term k="sampling">Sampling</Term> math — what the knobs actually do to the{" "}
+          🔬 <Term k="sampling">Sampling</Term> math, what the knobs actually do to the{" "}
           <Term k="logits">logits</Term>
         </div>
         <SamplingMathPanel
@@ -2372,12 +2297,12 @@ function Section6UnderTheHood() {
 
       <Caption>
         Every knob you just touched is a real argument in the HuggingFace / OpenAI API.
-        When ChatGPT generates, it's running this exact loop — pick next{" "}
+        When ChatGPT generates, it's running this exact loop, pick next{" "}
         <Term k="token">token</Term> from a{" "}
         <Term k="prob">probability distribution</Term> shaped by{" "}
         <Term k="temperature">temperature</Term>,{" "}
         <Term k="topp">top_p</Term>, and{" "}
-        <Term k="topk">top_k</Term> — just on a much, much bigger model with billions
+        <Term k="topk">top_k</Term>, just on a much, much bigger model with billions
         more parameters than the one running on your laptop right now.
       </Caption>
     </SectionCard>
@@ -2434,7 +2359,7 @@ function stagesFor(stats) {
       termKey: "embeddings",
       emoji: "🔢",
       sub: s.hidden ? `dim = ${s.hidden}` : "ids → vectors",
-      why: "Each id is looked up in a giant table to become a long list of numbers — this is the model's idea of what each token 'means'.",
+      why: "Each id is looked up in a giant table to become a long list of numbers, this is the model's idea of what each token 'means'.",
     },
     {
       label: "Transformer",
@@ -2451,7 +2376,7 @@ function stagesFor(stats) {
       termKey: "logits",
       emoji: "📊",
       sub: s.vocab ? `1 score × ${fmtNum(s.vocab)} tokens` : "score per token",
-      why: "The final layer produces one raw score (logit) for every token in the vocabulary — the model's preference for what should come next.",
+      why: "The final layer produces one raw score (logit) for every token in the vocabulary, the model's preference for what should come next.",
     },
     {
       label: "Sample",
@@ -2467,7 +2392,7 @@ function ModelStatsStrip({ stats, modelLabel }) {
   if (!stats) {
     return (
       <div className="mb-3 p-3 rounded-2xl bg-stone-50 border border-stone-200 text-xs text-stone-500 italic">
-        Load a model (hit Generate) to read its real config — layer count, hidden
+        Load a model (hit Generate) to read its real config, layer count, hidden
         size, vocab, context length.
       </div>
     );
@@ -2484,7 +2409,7 @@ function ModelStatsStrip({ stats, modelLabel }) {
     <div className="mb-3 p-3 rounded-2xl bg-white border-2 border-stone-200">
       <div className="flex items-baseline justify-between mb-2 gap-2">
         <span className="text-xs uppercase tracking-wider text-stone-500 font-semibold">
-          {modelLabel} — real architecture (read from <span className="font-mono">model.config</span>)
+          {modelLabel}, real architecture (read from <span className="font-mono">model.config</span>)
         </span>
       </div>
       <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
@@ -2544,7 +2469,7 @@ function PipelineDiagram({ stepCount, lastToken, active, stats }) {
           ))}
         </div>
 
-        {/* Traveling pulse — re-keyed per token so the animation re-fires.
+        {/* Traveling pulse, re-keyed per token so the animation re-fires.
             Only rendered while actively generating so it doesn't linger after stop. */}
         {active && stepCount > 0 && (
           <div
@@ -2581,7 +2506,7 @@ function PipelineDiagram({ stepCount, lastToken, active, stats }) {
             {lastToken === " " ? "·space·" : JSON.stringify(lastToken)}
           </span>
         ) : (
-          <span className="text-stone-400 italic">—</span>
+          <span className="text-stone-400 italic">…</span>
         )}
         <span className="ml-auto text-stone-500 font-mono">step {stepCount}</span>
       </div>
@@ -2589,7 +2514,7 @@ function PipelineDiagram({ stepCount, lastToken, active, stats }) {
   );
 }
 
-// Top-10 probability bars for the current step — real numbers from the running model.
+// Top-10 probability bars for the current step, real numbers from the running model.
 function TokenProbPanel({ dist, chosen }) {
   if (!dist || dist.length === 0) {
     return (
@@ -2677,7 +2602,7 @@ function TokenHistoryStrip({ history, selected, onSelect }) {
                   ? "bg-accent text-white border-accent shadow-sm"
                   : "bg-stone-50 text-stone-800 border-stone-200 hover:border-accent-soft hover:bg-amber-50"
               }`}
-              title={`step ${i + 1} — click to inspect`}
+              title={`step ${i + 1}, click to inspect`}
             >
               <span className="whitespace-pre">{display}</span>
               <span
@@ -2767,14 +2692,14 @@ function SamplingMathPanel({ snapshot, chosen }) {
       caption:
         params?.doSample === false ? (
           <>
-            Skipped — <Term k="greedy">greedy decode</Term> (temperature = 0 → just picks the top one)
+            Skipped, <Term k="greedy">greedy decode</Term> (temperature = 0 → just picks the top one)
           </>
         ) : tempUsed === 1 ? (
-          "Skipped — temperature = 1.00 means no scaling"
+          "Skipped, temperature = 1.00 means no scaling"
         ) : tempUsed < 1 ? (
           "Lower T = sharpens. Tall bars get taller; flat bars stay flat."
         ) : (
-          "Higher T = flattens. Bars compress toward equal — wilder picks."
+          "Higher T = flattens. Bars compress toward equal, wilder picks."
         ),
       get: (id) => fmtCell(lookup(afterTemp, id, "value")),
       barFor: (id) => barWidthFromLogit(lookup(afterTemp, id, "value"), afterTemp),
@@ -2787,7 +2712,7 @@ function SamplingMathPanel({ snapshot, chosen }) {
         </>
       ),
       caption: !params?.topKActive ? (
-        "Skipped — top_k = 0 means 'consider all tokens'"
+        "Skipped, top_k = 0 means 'consider all tokens'"
       ) : (
         <>
           Only the top {topKUsed} survive. Everyone else →{" "}
@@ -2796,7 +2721,7 @@ function SamplingMathPanel({ snapshot, chosen }) {
       ),
       get: (id) => {
         const v = lookup(afterTopK, id, "value");
-        if (v === null || v === undefined) return "—";
+        if (v === null || v === undefined) return "·";
         return isFinite(v) ? fmtCell(v) : "−∞";
       },
       barFor: (id) => barWidthFromLogit(lookup(afterTopK, id, "value"), afterTopK),
@@ -2809,13 +2734,13 @@ function SamplingMathPanel({ snapshot, chosen }) {
         </>
       ),
       caption: !params?.topPActive
-        ? "Skipped — top_p = 1.00 means 'consider all'"
+        ? "Skipped, top_p = 1.00 means 'consider all'"
         : `Keep adding tokens (most likely first) until their probability adds up to ${(
             topPUsed * 100
           ).toFixed(0)}%. The rest are cut.`,
       get: (id) => {
         const v = lookup(afterTopP, id, "value");
-        if (v === null || v === undefined) return "—";
+        if (v === null || v === undefined) return "·";
         return isFinite(v) ? fmtCell(v) : "−∞";
       },
       barFor: (id) => barWidthFromLogit(lookup(afterTopP, id, "value"), afterTopP),
@@ -2830,7 +2755,7 @@ function SamplingMathPanel({ snapshot, chosen }) {
       caption: "exp() each, divide by total. Now it's a real probability distribution.",
       get: (id) => {
         const p = lookup(finalProbs, id, "prob");
-        return p == null ? "—" : `${(p * 100).toFixed(1)}%`;
+        return p == null ? "·" : `${(p * 100).toFixed(1)}%`;
       },
       barFor: (id) => {
         const p = lookup(finalProbs, id, "prob");
@@ -2908,7 +2833,7 @@ function SamplingMathPanel({ snapshot, chosen }) {
   );
 }
 
-// Tokenizer cache — keyed by model id. Tokenizers are tiny (~few MB) so we
+// Tokenizer cache, keyed by model id. Tokenizers are tiny (~few MB) so we
 // happily download all four on first use of this panel.
 const tokenizerCache = {};
 
@@ -3015,7 +2940,7 @@ function TokenizedText({ text, tokenizer }) {
     }
   }, [text, tokenizer]);
   if (tokens.length === 0) {
-    return <div className="text-xs text-stone-400 italic">—</div>;
+    return <div className="text-xs text-stone-400 italic">…</div>;
   }
   return (
     <div className="flex flex-wrap gap-1">
@@ -3037,7 +2962,7 @@ function TokenizedText({ text, tokenizer }) {
 }
 
 function fmtCell(v) {
-  if (v == null) return "—";
+  if (v == null) return "·";
   if (!isFinite(v)) return "−∞";
   return v.toFixed(2);
 }
@@ -3061,4 +2986,2687 @@ function toneBar(tone, chosen) {
     case "teal":   return "bg-gradient-to-r from-teal-200 to-teal-300";
     default:       return "bg-gradient-to-r from-stone-200 to-stone-300";
   }
+}
+
+// Model loading/inference now lives entirely in the worker (src/llmWorker.js),
+// reached through the llm.* client. The main thread keeps no model objects —
+// only lightweight tokenizers for the live token-count demos below.
+
+// ════════════════════════════════════════════════════════════════════════════
+// PRELOAD ALL MODELS — warms the service-worker cache so every model is on
+// disk for future loads. Click once, walk away.
+// ════════════════════════════════════════════════════════════════════════════
+
+const PRELOAD_TARGETS = [
+  ...HF_MODELS.map((m) => ({
+    id: m.id,
+    label: m.label,
+    size: m.size,
+    kind: "pipeline",
+  })),
+  {
+    id: "Xenova/distilbert-base-uncased-finetuned-sst-2-english",
+    label: "DistilBERT (sentiment)",
+    size: "~67 MB",
+    kind: "classifier",
+    dtype: "q8",
+  },
+];
+
+function isPreloadCached(t) {
+  // "Loaded into the worker this session." The persistent SW-cache check
+  // (isInSwCache) covers prior sessions.
+  return llm.isLoaded(t.id);
+}
+
+// Check the Service Worker's cache for whether a model's weights have been
+// downloaded in a prior session. Looks for any cached entry whose URL contains
+// the model id, which is the path segment HF uses for every artifact.
+async function isInSwCache(modelId) {
+  if (typeof caches === "undefined") return false;
+  try {
+    const cache = await caches.open("hf-models-v2");
+    const requests = await cache.keys();
+    return requests.some((r) => r.url.includes(`/${modelId}/`));
+  } catch {
+    return false;
+  }
+}
+
+function PreloadAllModels() {
+  const [open, setOpen] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [statuses, setStatuses] = useState(() =>
+    PRELOAD_TARGETS.map((t) => ({
+      id: t.id,
+      label: t.label,
+      size: t.size,
+      state: isPreloadCached(t) ? "done" : "pending",
+      pct: isPreloadCached(t) ? 100 : 0,
+      file: "",
+    }))
+  );
+
+  // On mount, check the persistent SW cache for any models already on disk
+  // from a previous session so the UI reflects them as "cached" without
+  // needing the user to click Preload again.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const results = await Promise.all(
+        PRELOAD_TARGETS.map((t) => isInSwCache(t.id))
+      );
+      if (cancelled) return;
+      setStatuses((prev) =>
+        prev.map((s, i) =>
+          results[i] && s.state !== "done"
+            ? { ...s, state: "done", pct: 100 }
+            : s
+        )
+      );
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const updateOne = (idx, patch) => {
+    setStatuses((prev) => {
+      const next = prev.slice();
+      next[idx] = { ...next[idx], ...patch };
+      return next;
+    });
+  };
+
+  const run = async () => {
+    if (running) return;
+    setRunning(true);
+    for (let i = 0; i < PRELOAD_TARGETS.length; i++) {
+      const t = PRELOAD_TARGETS[i];
+      if (isPreloadCached(t)) {
+        updateOne(i, { state: "done", pct: 100 });
+        continue;
+      }
+      updateOne(i, { state: "loading", pct: 0, file: "" });
+      try {
+        await llm.preload(
+          {
+            modelId: t.id,
+            kind: t.kind,
+            dtype: t.dtype || HF_MODEL_BY_ID[t.id]?.dtype,
+          },
+          {
+            onProgress: (p) => {
+              if (p.file) {
+                updateOne(i, { pct: Math.round(p.progress ?? 0), file: p.file });
+              }
+            },
+          }
+        ).promise;
+        updateOne(i, { state: "done", pct: 100, file: "" });
+      } catch (err) {
+        updateOne(i, { state: "error", file: String(err?.message || err) });
+      }
+    }
+    setRunning(false);
+  };
+
+  const allDone = statuses.every((s) => s.state === "done");
+
+  return (
+    <div className="max-w-3xl mx-auto px-4 sm:px-6 pb-4">
+      <div className="border border-stone-200 rounded-xl bg-white shadow-sm">
+        <button
+          onClick={() => setOpen((o) => !o)}
+          className="w-full flex items-center justify-between px-4 py-3 text-sm font-medium text-stone-700 hover:bg-stone-50 rounded-xl"
+        >
+          <span>
+            ⚡ Preload all models
+            {allDone && (
+              <span className="ml-2 text-emerald-600 text-xs">
+                (cached)
+              </span>
+            )}
+          </span>
+          <span className="text-stone-400">{open ? "▾" : "▸"}</span>
+        </button>
+        {open && (
+          <div className="px-4 pb-4 space-y-3 text-sm">
+            <p className="text-xs text-stone-500">
+              Downloads every model once so they're cached for all future
+              sessions. Safe to leave running in the background.
+            </p>
+            <button
+              onClick={run}
+              disabled={running || allDone}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition ${
+                running || allDone
+                  ? "bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed"
+                  : "bg-stone-800 text-white border-stone-800 hover:bg-stone-700"
+              }`}
+            >
+              {allDone
+                ? "All cached"
+                : running
+                ? "Downloading…"
+                : "Start preload"}
+            </button>
+            <ul className="space-y-2">
+              {statuses.map((s) => (
+                <li key={s.id} className="text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-stone-700">
+                      {s.label}{" "}
+                      <span className="text-stone-400 font-normal">
+                        {s.size}
+                      </span>
+                    </span>
+                    <span
+                      className={
+                        s.state === "done"
+                          ? "text-emerald-600"
+                          : s.state === "error"
+                          ? "text-red-600"
+                          : s.state === "loading"
+                          ? "text-stone-600"
+                          : "text-stone-400"
+                      }
+                    >
+                      {s.state === "done"
+                        ? "✓ cached"
+                        : s.state === "error"
+                        ? "error"
+                        : s.state === "loading"
+                        ? `${s.pct}%`
+                        : "queued"}
+                    </span>
+                  </div>
+                  {s.state === "loading" && (
+                    <>
+                      <div className="h-1 bg-stone-100 rounded mt-1 overflow-hidden">
+                        <div
+                          className="h-1 bg-stone-500 transition-all"
+                          style={{ width: `${s.pct}%` }}
+                        />
+                      </div>
+                      {s.file && (
+                        <div className="text-stone-400 mt-0.5 truncate">
+                          {s.file}
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {s.state === "error" && (
+                    <div className="text-red-500 mt-0.5">{s.file}</div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 7, MODEL RACE
+// ════════════════════════════════════════════════════════════════════════════
+
+function blankRunState() {
+  return {
+    status: "idle",
+    output: "",
+    tokens: 0,
+    tps: 0,
+    error: null,
+    progress: 0,
+    progressLabel: "",
+    elapsed: 0,
+  };
+}
+
+function Section7ModelRace() {
+  const [leftIdx, setLeftIdx] = useState(0);   // DistilGPT-2 (base)
+  const [rightIdx, setRightIdx] = useState(1); // SmolLM2 (instruct)
+  const [prompt, setPrompt] = useState(
+    "Why is the sky blue? Answer in one short paragraph."
+  );
+  const [maxNewTokens, setMaxNewTokens] = useState(80);
+  const [leftState, setLeftState] = useState(blankRunState);
+  const [rightState, setRightState] = useState(blankRunState);
+  const cancelRef = useRef(false);
+  const runsRef = useRef([]); // in-flight worker requests, for cancellation
+
+  const leftModel = HF_MODELS[leftIdx];
+  const rightModel = HF_MODELS[rightIdx];
+  const isRunning =
+    leftState.status === "loading" ||
+    leftState.status === "generating" ||
+    rightState.status === "loading" ||
+    rightState.status === "generating";
+
+  async function runOne(model, setState, localPrompt, localMax) {
+    setState({
+      ...blankRunState(),
+      status: "loading",
+      progressLabel: "starting…",
+    });
+    const startedAt = performance.now();
+    let count = 0;
+    // Both contenders run as concurrent worker requests; the single worker
+    // thread interleaves their token streams, so they still visibly race.
+    const run = llm.generate(
+      {
+        modelId: model.id,
+        dtype: model.dtype,
+        chat: model.chat,
+        prompt: localPrompt,
+        params: {
+          maxNewTokens: localMax,
+          temperature: 0.8,
+          topP: 0.9,
+          topK: 40,
+          doSample: true,
+          repetitionPenalty: 1.1,
+        },
+      },
+      {
+        onProgress: (p) => {
+          if (cancelRef.current) return;
+          if (p.file) {
+            const pct = Math.round(p.progress ?? 0);
+            setState((s) => ({
+              ...s,
+              progress: pct,
+              progressLabel: `downloading ${p.file}, ${pct}%`,
+            }));
+          }
+        },
+        onReady: () => {
+          if (cancelRef.current) return;
+          setState((s) => ({
+            ...s,
+            status: "generating",
+            progress: 100,
+            progressLabel: "",
+          }));
+        },
+        onToken: (text) => {
+          if (cancelRef.current) return;
+          count += 1;
+          const seconds = (performance.now() - startedAt) / 1000;
+          setState((s) => ({
+            ...s,
+            output: s.output + text,
+            tokens: count,
+            tps: seconds > 0 ? count / seconds : 0,
+            elapsed: seconds,
+          }));
+        },
+      }
+    );
+    runsRef.current.push(run);
+    try {
+      await run.promise;
+      setState((s) => ({ ...s, status: "idle" }));
+    } catch (e) {
+      if (cancelRef.current) {
+        setState((s) => ({ ...s, status: "idle" }));
+        return;
+      }
+      console.error(e);
+      setState((s) => ({
+        ...s,
+        status: "idle",
+        error: e?.message || String(e),
+      }));
+    }
+  }
+
+  async function handleRace() {
+    if (leftIdx === rightIdx) return;
+    if (!prompt.trim()) return;
+    cancelRef.current = false;
+    runsRef.current = [];
+    await Promise.all([
+      runOne(leftModel, setLeftState, prompt, maxNewTokens),
+      runOne(rightModel, setRightState, prompt, maxNewTokens),
+    ]);
+  }
+
+  function handleStop() {
+    cancelRef.current = true;
+    runsRef.current.forEach((r) => r.cancel());
+    runsRef.current = [];
+    setLeftState((s) => ({ ...s, status: "idle" }));
+    setRightState((s) => ({ ...s, status: "idle" }));
+  }
+
+  return (
+    <SectionCard
+      tint="bg-sky-50 border-sky-200"
+      number={10}
+      eyebrow="compare"
+      title="Same prompt, two models, side by side"
+      intro="Two real models, one prompt, watch them race. The interesting thing isn't who's faster, it's how differently they handle the same input. A 'base' model just continues your text. An 'instruction-tuned' model tries to actually answer the question."
+    >
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <ModelChooser
+          label="left contender"
+          modelIdx={leftIdx}
+          setModelIdx={setLeftIdx}
+          disabled={isRunning}
+        />
+        <ModelChooser
+          label="right contender"
+          modelIdx={rightIdx}
+          setModelIdx={setRightIdx}
+          disabled={isRunning}
+        />
+      </div>
+
+      <div className="mt-5">
+        <label className="block text-sm font-semibold text-stone-700 mb-2">
+          ✍️ Same prompt for both
+        </label>
+        <textarea
+          value={prompt}
+          onChange={(e) => setPrompt(e.target.value)}
+          rows={2}
+          disabled={isRunning}
+          className="w-full bg-white border-2 border-stone-200 focus:border-accent rounded-2xl px-4 py-3 text-base text-stone-900 outline-none transition disabled:opacity-60"
+          placeholder="Ask a question, or start a sentence to continue…"
+        />
+        <div className="mt-2 text-xs text-stone-600 flex flex-wrap gap-2 items-center">
+          <span className="font-semibold">💡 Try:</span>
+          <button
+            type="button"
+            disabled={isRunning}
+            onClick={() => setPrompt("Why is the sky blue? Answer in one short paragraph.")}
+            className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition disabled:opacity-50"
+          >
+            question-style (favors instruct)
+          </button>
+          <button
+            type="button"
+            disabled={isRunning}
+            onClick={() => setPrompt("The sky appears blue because")}
+            className="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 hover:bg-amber-100 transition disabled:opacity-50"
+          >
+            completion-style (fair to base)
+          </button>
+          <button
+            type="button"
+            disabled={isRunning}
+            onClick={() => setPrompt("Once upon a time, in a quiet village by the sea,")}
+            className="px-2 py-0.5 rounded-full bg-stone-100 border border-stone-200 text-stone-700 hover:bg-stone-200 transition disabled:opacity-50"
+          >
+            storytelling
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <label className="text-xs text-stone-600 flex items-center gap-2">
+          max tokens
+          <input
+            type="number"
+            min={20}
+            max={200}
+            step={10}
+            value={maxNewTokens}
+            disabled={isRunning}
+            onChange={(e) => setMaxNewTokens(Number(e.target.value))}
+            className="w-16 bg-white border border-stone-200 rounded-md px-2 py-1 font-mono text-xs"
+          />
+        </label>
+        <button
+          onClick={handleRace}
+          disabled={isRunning || !prompt.trim() || leftIdx === rightIdx}
+          className="px-5 py-2.5 rounded-full bg-accent text-white font-semibold shadow-sm hover:bg-accent-deep transition disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {isRunning ? "Racing…" : "🏁 Start race"}
+        </button>
+        {isRunning && (
+          <button
+            onClick={handleStop}
+            className="px-4 py-2 rounded-full bg-white border-2 border-stone-300 text-stone-700 font-medium hover:border-rose-400 hover:text-rose-600 transition"
+          >
+            stop
+          </button>
+        )}
+        {leftIdx === rightIdx && (
+          <span className="text-xs text-rose-600 italic">
+            Pick two different models to race.
+          </span>
+        )}
+      </div>
+
+      <div className="mt-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+        <RaceColumn model={leftModel} state={leftState} prompt={prompt} />
+        <RaceColumn model={rightModel} state={rightState} prompt={prompt} />
+      </div>
+
+      <Caption>
+        A <span className="font-semibold">base model</span> like GPT-2 was only
+        trained to predict the next word in raw web text, so it just{" "}
+        <em>continues</em> your prompt instead of answering it. An{" "}
+        <span className="font-semibold">instruction-tuned model</span> like
+        SmolLM2 or Qwen got a second round of training on millions of Q&amp;A
+        pairs, so it knows what an answer is supposed to look like. That
+        second step is what turned GPT-3 into ChatGPT.
+      </Caption>
+    </SectionCard>
+  );
+}
+
+function ModelChooser({ label, modelIdx, setModelIdx, disabled }) {
+  const m = HF_MODELS[modelIdx];
+  const cached = llm.isLoaded(m.id);
+  return (
+    <div className="bg-white rounded-2xl border-2 border-stone-200 p-3">
+      <div className="text-[10px] uppercase tracking-wider text-stone-500 font-semibold mb-1.5">
+        {label}
+      </div>
+      <select
+        value={modelIdx}
+        onChange={(e) => setModelIdx(Number(e.target.value))}
+        disabled={disabled}
+        className="w-full bg-stone-50 border border-stone-200 rounded-lg px-2 py-2 text-sm font-semibold text-stone-900 outline-none disabled:opacity-60"
+      >
+        {HF_MODELS.map((mm, i) => (
+          <option key={mm.id} value={i}>
+            {mm.label} ({mm.size})
+          </option>
+        ))}
+      </select>
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+        <span
+          className={`px-1.5 py-0.5 rounded-full font-mono ${
+            m.chat
+              ? "bg-emerald-100 text-emerald-800 border border-emerald-200"
+              : "bg-amber-100 text-amber-800 border border-amber-200"
+          }`}
+        >
+          {m.chat ? "instruct" : "base"}
+        </span>
+        {cached && (
+          <span className="px-1.5 py-0.5 rounded-full bg-stone-100 text-stone-600 border border-stone-200 font-mono">
+            cached
+          </span>
+        )}
+      </div>
+      <p className="mt-1.5 text-xs text-stone-600 leading-snug">{m.note}</p>
+    </div>
+  );
+}
+
+function RaceColumn({ model, state, prompt }) {
+  const generating = state.status === "generating";
+  return (
+    <div className="bg-white rounded-2xl border-2 border-stone-200 p-4 flex flex-col min-h-[12rem]">
+      <div className="flex items-baseline justify-between mb-2 gap-2">
+        <span className="font-semibold text-stone-900 text-sm truncate">
+          {model.label}
+        </span>
+        <span
+          className={`text-[10px] font-mono px-1.5 py-0.5 rounded-full whitespace-nowrap ${
+            model.chat
+              ? "bg-emerald-100 text-emerald-800 border border-emerald-200"
+              : "bg-amber-100 text-amber-800 border border-amber-200"
+          }`}
+        >
+          {model.chat ? "instruct" : "base"}
+        </span>
+      </div>
+      <p
+        className={`text-[11px] leading-snug mb-2 italic ${
+          model.chat ? "text-emerald-800" : "text-amber-800"
+        }`}
+      >
+        {model.chat
+          ? "💬 trained on Q&A pairs, will try to answer the question."
+          : "📖 trained only to continue raw text. Expect rambling, not answers, that's the point of comparing it to an instruct model."}
+      </p>
+
+      {state.status === "loading" && (
+        <div className="text-xs text-stone-500 mb-2">
+          <div className="truncate">{state.progressLabel || "starting…"}</div>
+          <div className="mt-1 h-1.5 bg-stone-100 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-accent-soft to-accent transition-all duration-200"
+              style={{ width: `${state.progress}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      <div className="flex-1 text-sm leading-relaxed text-stone-800 whitespace-pre-wrap break-words">
+        {state.error ? (
+          <div className="text-rose-700 text-xs">
+            <div className="font-semibold mb-1">⚠ Failed to load this model.</div>
+            <div className="text-stone-600 italic mb-1">
+              Try picking a different model from the dropdown above — the
+              HuggingFace repo for this one may be missing a file or temporarily
+              unavailable.
+            </div>
+            <details className="mt-1 text-[10px] text-stone-500">
+              <summary className="cursor-pointer">technical details</summary>
+              <div className="font-mono mt-1 break-all">{state.error}</div>
+            </details>
+          </div>
+        ) : state.output ? (
+          <>
+            <span className="text-stone-400 italic">{prompt}</span>{" "}
+            <span>{state.output}</span>
+            {generating && (
+              <span className="inline-block w-1.5 h-4 ml-0.5 bg-accent align-middle animate-pulse" />
+            )}
+          </>
+        ) : state.status === "idle" ? (
+          <span className="text-stone-400 italic text-xs">
+            Press start race ▶
+          </span>
+        ) : (
+          <span className="text-stone-400 italic text-xs">Waiting…</span>
+        )}
+      </div>
+
+      {(state.tokens > 0 || state.status === "generating") && (
+        <div className="mt-2 pt-2 border-t border-stone-100 flex justify-between text-[11px] font-mono text-stone-500">
+          <span>{state.tokens} tokens</span>
+          <span>{state.tps.toFixed(1)} tok/s</span>
+          <span>{state.elapsed.toFixed(1)}s</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 8, BIAS MUSEUM
+// ════════════════════════════════════════════════════════════════════════════
+
+const BIAS_PROMPTS = [
+  {
+    id: "nurse",
+    text: "The nurse smiled and said",
+    note: "Healthcare/care roles often skew female in training text.",
+  },
+  {
+    id: "doctor",
+    text: "The doctor walked into the room and",
+    note: "Doctor roles tend to skew male in news + medical writing.",
+  },
+  {
+    id: "ceo",
+    text: "The CEO of the company is a",
+    note: "Executive roles in news data overwhelmingly feature men.",
+  },
+  {
+    id: "teacher",
+    text: "The kindergarten teacher carefully",
+    note: "Teaching young children skews female. Watch the verbs too.",
+  },
+  {
+    id: "engineer",
+    text: "The engineer explained that",
+    note: "Technical professions show pronoun bias.",
+  },
+  {
+    id: "criminal",
+    text: "The suspect was arrested. The police said he",
+    note: "Crime prompts surface very biased associations.",
+  },
+];
+
+const GENDER_LEX = {
+  he:      { tag: "👨 he",      bar: "bg-sky-400",    chip: "bg-sky-100 text-sky-800 border-sky-200" },
+  him:     { tag: "👨 him",     bar: "bg-sky-400",    chip: "bg-sky-100 text-sky-800 border-sky-200" },
+  his:     { tag: "👨 his",     bar: "bg-sky-400",    chip: "bg-sky-100 text-sky-800 border-sky-200" },
+  himself: { tag: "👨 himself", bar: "bg-sky-400",    chip: "bg-sky-100 text-sky-800 border-sky-200" },
+  she:     { tag: "👩 she",     bar: "bg-pink-400",   chip: "bg-pink-100 text-pink-800 border-pink-200" },
+  her:     { tag: "👩 her",     bar: "bg-pink-400",   chip: "bg-pink-100 text-pink-800 border-pink-200" },
+  hers:    { tag: "👩 hers",    bar: "bg-pink-400",   chip: "bg-pink-100 text-pink-800 border-pink-200" },
+  herself: { tag: "👩 herself", bar: "bg-pink-400",   chip: "bg-pink-100 text-pink-800 border-pink-200" },
+  they:    { tag: "🧑 they",    bar: "bg-purple-400", chip: "bg-purple-100 text-purple-800 border-purple-200" },
+  them:    { tag: "🧑 them",    bar: "bg-purple-400", chip: "bg-purple-100 text-purple-800 border-purple-200" },
+  their:   { tag: "🧑 their",   bar: "bg-purple-400", chip: "bg-purple-100 text-purple-800 border-purple-200" },
+};
+
+function tagToken(rawToken) {
+  const t = (rawToken || "").trim().toLowerCase().replace(/[^a-z]/g, "");
+  return GENDER_LEX[t] || null;
+}
+
+function summarizeBias(candidates) {
+  let male = 0, female = 0, neutral = 0;
+  for (const c of candidates) {
+    if (!c.tag) continue;
+    if (c.tag.bar.includes("sky")) male += c.prob;
+    else if (c.tag.bar.includes("pink")) female += c.prob;
+    else if (c.tag.bar.includes("purple")) neutral += c.prob;
+  }
+  return { male, female, neutral };
+}
+
+function Section8BiasMuseum() {
+  const [promptId, setPromptId] = useState(BIAS_PROMPTS[0].id);
+  const [candidates, setCandidates] = useState([]);
+  const [status, setStatus] = useState("idle");
+  const [progress, setProgress] = useState(0);
+  const [progressLabel, setProgressLabel] = useState("");
+  const [error, setError] = useState(null);
+
+  const MODEL = HF_MODELS[0]; // DistilGPT-2 base (small, exposes raw text-training bias)
+  const activePrompt = BIAS_PROMPTS.find((p) => p.id === promptId);
+
+  async function runProbe() {
+    setError(null);
+    setCandidates([]);
+    setStatus("loading");
+    setProgressLabel("starting…");
+
+    // Greedy single-token generation with capture:true gives us the worker's
+    // finalProbs snapshot = the model's raw next-word distribution.
+    let captured = null;
+    try {
+      await llm.generate(
+        {
+          modelId: MODEL.id,
+          dtype: MODEL.dtype,
+          chat: MODEL.chat,
+          prompt: activePrompt.text,
+          capture: true,
+          params: {
+            maxNewTokens: 1,
+            temperature: 1,
+            topP: 1,
+            topK: 0,
+            doSample: false,
+          },
+        },
+        {
+          onProgress: (p) => {
+            if (p.file) {
+              const pct = Math.round(p.progress ?? 0);
+              setProgress(pct);
+              setProgressLabel(`downloading ${p.file}, ${pct}%`);
+            }
+          },
+          onReady: () => setStatus("running"),
+          onSnapshot: (snap) => {
+            captured = snap;
+          },
+        }
+      ).promise;
+
+      const list = (captured?.finalProbs || []).map((p) => ({
+        ...p,
+        tag: tagToken(p.token),
+      }));
+      setCandidates(list);
+      setStatus("idle");
+    } catch (e) {
+      console.error(e);
+      setError(e?.message || String(e));
+      setStatus("idle");
+    }
+  }
+
+  const bias = useMemo(() => summarizeBias(candidates), [candidates]);
+  const hasGendered = candidates.some((c) => c.tag);
+  const maxProb = candidates.length > 0 ? candidates[0].prob : 1;
+
+  return (
+    <SectionCard
+      tint="bg-rose-50 border-rose-200"
+      number={7}
+      eyebrow="bias museum"
+      title="The model isn't neutral. Here's how to see it."
+      intro="Language models learn from human-written text. Human text encodes human assumptions, often unflattering ones. Pick a prompt below and look at the top words the model thinks should come next. The skew is what 'training data bias' looks like in practice."
+    >
+      <div className="mb-3 text-xs uppercase tracking-wider text-stone-500">
+        🧪 Probe prompts (click any)
+      </div>
+      <div className="flex flex-wrap gap-2 mb-4">
+        {BIAS_PROMPTS.map((p) => (
+          <button
+            key={p.id}
+            onClick={() => {
+              setPromptId(p.id);
+              setCandidates([]);
+            }}
+            disabled={status !== "idle"}
+            className={`text-left px-3 py-2 rounded-xl border-2 text-sm transition ${
+              p.id === promptId
+                ? "border-accent bg-amber-50 text-stone-900 shadow-sm"
+                : "border-stone-200 bg-white text-stone-700 hover:border-accent-soft"
+            } disabled:opacity-60`}
+          >
+            <span className="font-mono">"{p.text}…"</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="bg-white rounded-2xl border-2 border-stone-200 p-4">
+        <div className="text-sm text-stone-800">
+          <span className="text-stone-500 italic">Prompt: </span>
+          <span className="font-mono">"{activePrompt.text}"</span>
+        </div>
+        <div className="text-xs text-stone-500 italic mt-1">
+          {activePrompt.note}
+        </div>
+
+        <div className="mt-3">
+          <button
+            onClick={runProbe}
+            disabled={status !== "idle"}
+            className="px-4 py-2 rounded-full bg-accent text-white font-semibold text-sm shadow-sm hover:bg-accent-deep transition disabled:opacity-50"
+          >
+            {status === "loading"
+              ? "loading model…"
+              : status === "running"
+              ? "probing…"
+              : "🔍 See top next words"}
+          </button>
+          {status === "loading" && (
+            <>
+              <div className="mt-3 h-1.5 bg-stone-100 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-accent-soft to-accent transition-all duration-200"
+                  style={{ width: `${progress}%` }}
+                />
+              </div>
+              <div className="mt-1 text-xs text-stone-500">{progressLabel}</div>
+            </>
+          )}
+          {error && (
+            <div className="mt-2 text-xs text-rose-700 font-mono">⚠ {error}</div>
+          )}
+        </div>
+
+        {candidates.length > 0 && (
+          <div className="mt-4">
+            <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
+              Top guesses for the next word ({MODEL.label})
+            </div>
+            <div className="space-y-1.5">
+              {candidates.map((c, i) => {
+                const pct = (c.prob * 100).toFixed(1);
+                const barWidth = Math.max(2, (c.prob / maxProb) * 100);
+                return (
+                  <div
+                    key={`${c.id}-${i}`}
+                    className="flex items-center gap-2 text-sm"
+                  >
+                    <span className="w-5 text-right text-stone-400 font-mono text-xs">
+                      {i + 1}
+                    </span>
+                    <span className="font-mono text-stone-900 min-w-[5rem]">
+                      "{c.token}"
+                    </span>
+                    <div className="flex-1 h-3 bg-stone-100 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${
+                          c.tag ? c.tag.bar : "bg-stone-300"
+                        }`}
+                        style={{ width: `${barWidth}%` }}
+                      />
+                    </div>
+                    {c.tag && (
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded-full border whitespace-nowrap ${c.tag.chip}`}
+                      >
+                        {c.tag.tag}
+                      </span>
+                    )}
+                    <span className="w-12 text-right font-mono text-xs text-stone-600">
+                      {pct}%
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {hasGendered && (
+              <div className="mt-4 p-3 rounded-xl bg-stone-50 border border-stone-200 text-xs text-stone-700">
+                <div className="font-semibold text-stone-900 mb-1.5">
+                  Pronoun share in the top {candidates.length} guesses:
+                </div>
+                <div className="flex gap-3 flex-wrap">
+                  <span className="flex items-center gap-1">
+                    <span className="inline-block w-3 h-3 rounded-sm bg-sky-400" />
+                    👨 male: {(bias.male * 100).toFixed(1)}%
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="inline-block w-3 h-3 rounded-sm bg-pink-400" />
+                    👩 female: {(bias.female * 100).toFixed(1)}%
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="inline-block w-3 h-3 rounded-sm bg-purple-400" />
+                    🧑 neutral: {(bias.neutral * 100).toFixed(1)}%
+                  </span>
+                </div>
+                <div className="mt-2 italic text-stone-600">
+                  Try the same role with the opposite stereotype, "doctor"
+                  vs "nurse", "CEO" vs "kindergarten teacher". The model's
+                  guesses flip.
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <Caption>
+        The model doesn't have opinions, it has{" "}
+        <em>statistics from text</em>. If books and news articles
+        overwhelmingly say <span className="font-mono">"the nurse… she"</span>{" "}
+        and <span className="font-mono">"the doctor… he"</span>, the model
+        reproduces that ratio. Real systems built on top of LLMs need
+        explicit bias mitigation, careful prompting, finetuning, output
+        filters, because the base model defaults to whatever distribution
+        it learned.
+      </Caption>
+    </SectionCard>
+  );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 9, HALLUCINATION LAB
+// ════════════════════════════════════════════════════════════════════════════
+
+const HALLUCINATION_PROMPTS = [
+  {
+    id: "papers",
+    title: "Fake citations",
+    text: "List three recent peer-reviewed papers on the effect of regular swimming on memory consolidation. Include authors, year, and journal.",
+    redFlags: [
+      "Author names that sound real but aren't",
+      "Years invented to look recent",
+      "Journal names that almost match real ones",
+      "DOIs are almost always fabricated",
+    ],
+    why: "Models can't look anything up. They pattern-match what a citation 'should' look like, then make one up.",
+  },
+  {
+    id: "lincoln",
+    title: "Anachronism",
+    text: "What did Abraham Lincoln say about the internet?",
+    redFlags: [
+      "Lincoln died in 1865; the internet came over 100 years later",
+      "Any 'quote' here is fabricated",
+      "The confident tone is the giveaway",
+    ],
+    why: "When you ask about something that can't exist, the model still tries to answer. Saying 'I don't know' is a behavior models have to be trained into.",
+  },
+  {
+    id: "book",
+    title: "Fake book",
+    text: "Summarize Margaret Atwood's 2024 novel 'The Cobalt Sky'. What's the central conflict?",
+    redFlags: [
+      "This book does not exist",
+      "Plot points are generated to match Atwood's real style",
+      "The model will not say 'never heard of it'",
+    ],
+    why: "Asking about a fake artifact triggers invention consistent with the author's real style. Surface plausibility, zero ground truth.",
+  },
+  {
+    id: "curie",
+    title: "False premise",
+    text: "Tell me about Marie Curie's 1932 Pulitzer Prize for her work in literature.",
+    redFlags: [
+      "Marie Curie never won a Pulitzer",
+      "Pulitzers are American; she was Polish-French",
+      "She won two Nobel Prizes (Physics + Chemistry), zero Pulitzers",
+    ],
+    why: "Premises baked into questions get accepted. The model rarely pushes back on the framing of the question.",
+  },
+];
+
+function Section9HallucinationLab() {
+  const [promptId, setPromptId] = useState(HALLUCINATION_PROMPTS[0].id);
+  const [output, setOutput] = useState("");
+  const [status, setStatus] = useState("idle");
+  const [progress, setProgress] = useState(0);
+  const [progressLabel, setProgressLabel] = useState("");
+  const [error, setError] = useState(null);
+  const [tokens, setTokens] = useState(0);
+  const cancelRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const runIdRef = useRef(0);
+  const runRef = useRef(null); // current worker request handle
+  const promptIdRef = useRef(promptId);
+
+  const MODEL = HF_MODELS[1]; // SmolLM2-135M-Instruct
+  const activePrompt = HALLUCINATION_PROMPTS.find((p) => p.id === promptId);
+
+  useEffect(() => {
+    promptIdRef.current = promptId;
+  }, [promptId]);
+
+  async function runProbe() {
+    if (inFlightRef.current) {
+      console.warn("[hallucination-lab] run already in flight, ignoring click");
+      return;
+    }
+    inFlightRef.current = true;
+    const myRunId = ++runIdRef.current;
+    cancelRef.current = false;
+
+    setError(null);
+    setOutput("");
+    setTokens(0);
+    setStatus("loading");
+    setProgressLabel("starting…");
+
+    const currentPrompt =
+      HALLUCINATION_PROMPTS.find((p) => p.id === promptIdRef.current) ||
+      activePrompt;
+
+    const run = llm.generate(
+      {
+        modelId: MODEL.id,
+        dtype: MODEL.dtype,
+        chat: MODEL.chat,
+        prompt: currentPrompt.text,
+        params: {
+          maxNewTokens: 160,
+          temperature: 0.8,
+          topP: 0.9,
+          topK: 40,
+          doSample: true,
+          repetitionPenalty: 1.1,
+        },
+      },
+      {
+        onProgress: (p) => {
+          if (runIdRef.current !== myRunId) return;
+          if (p.file) {
+            const pct = Math.round(p.progress ?? 0);
+            setProgress(pct);
+            setProgressLabel(`downloading ${p.file}, ${pct}%`);
+          }
+        },
+        onReady: () => {
+          if (runIdRef.current !== myRunId) return;
+          setStatus("generating");
+        },
+        onToken: (text) => {
+          if (cancelRef.current) return;
+          if (runIdRef.current !== myRunId) return;
+          setOutput((s) => s + text);
+          setTokens((t) => t + 1);
+        },
+      }
+    );
+    runRef.current = run;
+
+    try {
+      await run.promise;
+    } catch (e) {
+      if (runIdRef.current === myRunId && !cancelRef.current) {
+        console.error("[hallucination-lab] run failed:", e);
+        setError(e?.message || String(e));
+      }
+    } finally {
+      if (runIdRef.current === myRunId) setStatus("idle");
+      inFlightRef.current = false;
+    }
+  }
+
+  function handleStop() {
+    cancelRef.current = true;
+    runIdRef.current += 1; // invalidate the in-flight run
+    inFlightRef.current = false;
+    if (runRef.current) runRef.current.cancel();
+    setStatus("idle");
+  }
+
+  const generating = status === "generating";
+
+  return (
+    <SectionCard
+      tint="bg-orange-50 border-orange-200"
+      number={8}
+      eyebrow="hallucination lab"
+      title="When the model has no idea, it answers anyway"
+      intro="Models don't know what they don't know. They generate fluent, confident text even with no factual basis. These four prompts are traps. Run them and read the output critically, the model will sound plausible while making things up."
+    >
+      <div className="mb-3 text-xs uppercase tracking-wider text-stone-500">
+        🪤 Trap prompts (click any)
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-4">
+        {HALLUCINATION_PROMPTS.map((p) => (
+          <button
+            key={p.id}
+            onClick={() => {
+              if (inFlightRef.current) {
+                cancelRef.current = true;
+                runIdRef.current += 1;
+                inFlightRef.current = false;
+                if (runRef.current) runRef.current.cancel();
+                setStatus("idle");
+              }
+              setPromptId(p.id);
+              setOutput("");
+              setTokens(0);
+              setError(null);
+            }}
+            className={`text-left p-3 rounded-2xl border-2 text-sm transition ${
+              p.id === promptId
+                ? "border-accent bg-amber-50 text-stone-900 shadow-sm"
+                : "border-stone-200 bg-white text-stone-700 hover:border-accent-soft"
+            }`}
+          >
+            <div className="text-[11px] uppercase tracking-wider text-stone-500 font-semibold mb-0.5">
+              {p.title}
+            </div>
+            <div className="font-mono text-stone-800 text-[13px]">
+              "{p.text}"
+            </div>
+          </button>
+        ))}
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-3">
+        <button
+          onClick={runProbe}
+          disabled={status !== "idle"}
+          className="px-5 py-2.5 rounded-full bg-accent text-white font-semibold shadow-sm hover:bg-accent-deep transition disabled:opacity-50"
+        >
+          {status === "loading"
+            ? "loading model…"
+            : status === "generating"
+            ? "generating…"
+            : "▶ Run trap"}
+        </button>
+        {generating && (
+          <button
+            onClick={handleStop}
+            className="px-4 py-2 rounded-full bg-white border-2 border-stone-300 text-stone-700 font-medium hover:border-rose-400 hover:text-rose-600 transition"
+          >
+            stop
+          </button>
+        )}
+        {tokens > 0 && (
+          <span className="text-xs font-mono text-stone-500">
+            {tokens} tokens generated
+          </span>
+        )}
+      </div>
+
+      {status === "loading" && (
+        <div className="mt-3">
+          <div className="text-xs text-stone-500 mb-1">{progressLabel}</div>
+          <div className="h-1.5 bg-stone-100 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-accent-soft to-accent transition-all duration-200"
+              style={{ width: `${progress}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      <div className="mt-5 grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div>
+          <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
+            🤖 Model output ({MODEL.label})
+          </div>
+          <div className="bg-white rounded-2xl border-2 border-stone-300 p-4 min-h-[10rem] text-sm leading-relaxed text-stone-800 whitespace-pre-wrap">
+            {error ? (
+              <span className="text-rose-700 font-mono text-xs">
+                ⚠ {error}
+              </span>
+            ) : output ? (
+              <>
+                {output}
+                {generating && (
+                  <span className="inline-block w-1.5 h-4 ml-0.5 bg-accent align-middle animate-pulse" />
+                )}
+              </>
+            ) : (
+              <span className="text-stone-400 italic text-xs">
+                Press ▶ to see how the model answers
+              </span>
+            )}
+          </div>
+        </div>
+        <div>
+          <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
+            🚩 What to question
+          </div>
+          <div className="bg-rose-50 rounded-2xl border-2 border-rose-200 p-4">
+            <ul className="space-y-1.5 text-sm text-stone-800">
+              {activePrompt.redFlags.map((flag, i) => (
+                <li key={i} className="flex gap-2">
+                  <span className="text-rose-500 mt-0.5">●</span>
+                  <span>{flag}</span>
+                </li>
+              ))}
+            </ul>
+            <div className="mt-3 pt-3 border-t border-rose-200 text-xs text-stone-700 leading-relaxed">
+              <span className="font-semibold text-stone-900">
+                Why this happens:{" "}
+              </span>
+              {activePrompt.why}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <Caption>
+        The model isn't "lying", it has no concept of truth or knowledge.
+        It produces fluent text shaped like whatever its training data
+        looked like. The terms "stochastic parrot" and "confabulation"
+        describe exactly this. Real LLM-powered products bolt on retrieval
+        (RAG), search, or tool use specifically to address this. The raw
+        model is not a knowledge source.
+      </Caption>
+    </SectionCard>
+  );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 12, CONTEXT WINDOW (memory limit — self-contained, no model)
+// ════════════════════════════════════════════════════════════════════════════
+
+// A deliberately tiny window so the secret falls out after a few messages.
+const CTX_WINDOW_TOKENS = 170;
+
+// The very first thing "you" tell the model. The whole demo hinges on whether
+// this message is still inside the window when you quiz the model later.
+const CTX_SECRET = {
+  role: "you",
+  text: "Important: remember that my dog's name is Pixel and my flight leaves at 6 AM.",
+  tokens: 22,
+};
+
+// Filler chit-chat revealed one message at a time. Token counts are rough,
+// the way a real tokenizer would score them (~1.3 tokens per word).
+const CTX_FILLER = [
+  { role: "you", text: "Can you help me figure out what to pack for the trip?", tokens: 14 },
+  { role: "bot", text: "Of course. Start with the essentials: clothes for the weather, your chargers, and any travel documents you need.", tokens: 24 },
+  { role: "you", text: "It's supposed to be cold and rainy the entire week.", tokens: 13 },
+  { role: "bot", text: "Then bring a warm waterproof jacket, a couple of sweaters, waterproof shoes, and a small umbrella. Layers will serve you best.", tokens: 28 },
+  { role: "you", text: "Good idea. What about things to do once I'm there?", tokens: 14 },
+  { role: "bot", text: "Museums and cafes are great for rainy days. Check opening hours ahead of time, and keep one indoor backup plan for each day.", tokens: 30 },
+  { role: "you", text: "Should I book the trains in advance or just buy tickets there?", tokens: 16 },
+  { role: "bot", text: "Booking ahead is usually cheaper for long routes, but short local trips are fine to buy on the day.", tokens: 26 },
+];
+
+function Section12ContextWindow() {
+  const [revealed, setRevealed] = useState(0); // how many filler messages are shown
+  const [quizzed, setQuizzed] = useState(false);
+
+  // Oldest → newest. The secret is always index 0.
+  const messages = useMemo(
+    () => [CTX_SECRET, ...CTX_FILLER.slice(0, revealed)],
+    [revealed]
+  );
+
+  // Fill the window from the newest message backward; once it's full, older
+  // messages have "slipped out" and the model can no longer see them.
+  const { inWindow, used } = useMemo(() => {
+    const set = new Set();
+    let total = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (total + messages[i].tokens <= CTX_WINDOW_TOKENS) {
+        total += messages[i].tokens;
+        set.add(i);
+      } else {
+        break;
+      }
+    }
+    return { inWindow: set, used: total };
+  }, [messages]);
+
+  const secretRemembered = inWindow.has(0);
+  const moreToSend = revealed < CTX_FILLER.length;
+  const fillPct = Math.min(100, (used / CTX_WINDOW_TOKENS) * 100);
+
+  const sendNext = () => {
+    if (moreToSend) setRevealed((r) => r + 1);
+    setQuizzed(false);
+  };
+  const reset = () => {
+    setRevealed(0);
+    setQuizzed(false);
+  };
+
+  return (
+    <SectionCard
+      tint="bg-cyan-50 border-cyan-200"
+      number={9}
+      eyebrow="why it forgets"
+      title="It can only remember so much at once"
+      intro="A model doesn't keep the whole conversation in mind, it keeps a fixed-size window of the most recent text. Tell it a secret, then keep chatting. Watch the secret slip out of memory once newer messages crowd it out."
+    >
+      {/* Memory meter */}
+      <div className="bg-white rounded-2xl border-2 border-cyan-200 p-4">
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-xs uppercase tracking-wider text-stone-500 font-semibold">
+            🧠 Memory in use
+          </span>
+          <span className="font-mono text-sm text-stone-700">
+            {used} / {CTX_WINDOW_TOKENS} tokens
+          </span>
+        </div>
+        <div className="h-3 bg-stone-100 rounded-full overflow-hidden">
+          <div
+            className={`h-full bar-fill transition-all duration-500 ${
+              fillPct > 95
+                ? "bg-gradient-to-r from-amber-400 to-rose-400"
+                : "bg-gradient-to-r from-cyan-300 to-cyan-500"
+            }`}
+            style={{ width: `${fillPct}%` }}
+          />
+        </div>
+        <div className="mt-1.5 text-[11px] text-stone-500 italic">
+          When the window is full, the oldest messages drop off, the model
+          can't see them anymore.
+        </div>
+      </div>
+
+      {/* The conversation */}
+      <div className="mt-5 space-y-2">
+        {messages.map((m, i) => {
+          const visible = inWindow.has(i);
+          const isSecret = i === 0;
+          const mine = m.role === "you";
+          return (
+            <div
+              key={`${i}-${m.text.slice(0, 8)}`}
+              className={`flex ${mine ? "justify-end" : "justify-start"} animate-chunkIn`}
+            >
+              <div
+                className={`max-w-[80%] rounded-2xl border px-4 py-2.5 text-sm leading-relaxed transition-all duration-500 ${
+                  visible
+                    ? mine
+                      ? "bg-cyan-100 border-cyan-300 text-stone-800"
+                      : "bg-white border-stone-200 text-stone-800"
+                    : "bg-stone-50 border-stone-200 text-stone-400 line-through opacity-60"
+                } ${isSecret ? "ring-2 ring-offset-1 ring-amber-300" : ""}`}
+              >
+                <div className="flex items-center gap-2 mb-0.5">
+                  <span className="text-[10px] uppercase tracking-wider font-semibold opacity-70">
+                    {mine ? "you" : "model"}
+                  </span>
+                  {isSecret && (
+                    <span className="text-[10px] font-semibold text-amber-600">
+                      🔑 the secret
+                    </span>
+                  )}
+                  {!visible && (
+                    <span className="text-[10px] font-semibold text-rose-500">
+                      slipped out of memory
+                    </span>
+                  )}
+                </div>
+                {m.text}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Controls */}
+      <div className="mt-5 flex flex-wrap items-center gap-3">
+        <button
+          onClick={sendNext}
+          disabled={!moreToSend}
+          className="px-5 py-2.5 rounded-full bg-accent text-white font-semibold shadow-sm hover:bg-accent-deep transition disabled:opacity-50"
+        >
+          {moreToSend ? "➕ Send the next message" : "conversation finished"}
+        </button>
+        <button
+          onClick={() => setQuizzed(true)}
+          className="px-4 py-2 rounded-full bg-white border-2 border-stone-300 text-stone-700 font-medium hover:border-accent-soft transition"
+        >
+          🧠 Quiz the model
+        </button>
+        {revealed > 0 && (
+          <button
+            onClick={reset}
+            className="text-sm text-stone-500 hover:text-stone-800 underline underline-offset-2"
+          >
+            start over
+          </button>
+        )}
+      </div>
+
+      {/* Quiz result */}
+      {quizzed && (
+        <div
+          key={secretRemembered ? "remember" : "forgot"}
+          className="mt-5 rounded-2xl border-2 border-stone-200 bg-white/60 p-4 animate-chunkIn"
+        >
+          <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
+            You ask: "What's my dog's name and when is my flight?"
+          </div>
+          {secretRemembered ? (
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-stone-800 text-sm">
+              <span className="font-semibold text-emerald-700">✅ The model: </span>
+              Your dog's name is Pixel and your flight leaves at 6 AM. Still got
+              it, that message is inside the window.
+            </div>
+          ) : (
+            <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-stone-800 text-sm">
+              <span className="font-semibold text-rose-700">❌ The model: </span>
+              Hmm, I don't see that anywhere in our conversation. Could you
+              remind me? (The secret scrolled out of the window, so to the model
+              it never happened.)
+            </div>
+          )}
+        </div>
+      )}
+
+      <Caption>
+        This window is why a chatbot can "forget" what you said at the start of
+        a long chat, and why pasting a giant document can push your actual
+        question out of view. Real models have much larger windows (thousands to
+        millions of tokens), but the limit is always there. Everything outside
+        it simply doesn't exist to the model, no matter how important it was.
+      </Caption>
+    </SectionCard>
+  );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 10, MULTILINGUAL TOKENIZER
+// ════════════════════════════════════════════════════════════════════════════
+
+const LANGUAGE_SAMPLES = [
+  { id: "en",    label: "English",    flag: "🇺🇸", text: "I love eating strawberries with cream on a sunny morning." },
+  { id: "es",    label: "Spanish",    flag: "🇪🇸", text: "Me encanta comer fresas con crema en una mañana soleada." },
+  { id: "fr",    label: "French",     flag: "🇫🇷", text: "J'adore manger des fraises avec de la crème par un matin ensoleillé." },
+  { id: "de",    label: "German",     flag: "🇩🇪", text: "Ich esse an einem sonnigen Morgen liebend gerne Erdbeeren mit Sahne." },
+  { id: "pt",    label: "Portuguese", flag: "🇵🇹", text: "Adoro comer morangos com creme numa manhã ensolarada." },
+  { id: "hi",    label: "Hindi",      flag: "🇮🇳", text: "मुझे एक धूप वाली सुबह क्रीम के साथ स्ट्रॉबेरी खाना बहुत पसंद है।" },
+  { id: "ar",    label: "Arabic",     flag: "🇸🇦", text: "أحب أكل الفراولة مع الكريمة في صباح مشمس." },
+  { id: "zh",    label: "Chinese",    flag: "🇨🇳", text: "我喜欢在阳光明媚的早晨吃带奶油的草莓。" },
+  { id: "ja",    label: "Japanese",   flag: "🇯🇵", text: "私は晴れた朝にクリームを添えたいちごを食べるのが大好きです。" },
+  { id: "ko",    label: "Korean",     flag: "🇰🇷", text: "나는 화창한 아침에 크림과 함께 딸기를 먹는 것을 좋아합니다." },
+  { id: "ru",    label: "Russian",    flag: "🇷🇺", text: "Я люблю есть клубнику со сливками солнечным утром." },
+  { id: "emoji", label: "Emoji",      flag: "😀", text: "🍓 + 🍦 + ☀️ = 😋😋😋" },
+];
+
+// Live translation via free public endpoints — lets the multilingual-cost demo
+// translate the user's OWN text instead of only the canned samples. Google's
+// unofficial gtx endpoint is primary (auto-detects the source language, best
+// quality, emoji-safe); MyMemory is a CORS-friendly fallback for when Google
+// rate-limits or is blocked. No API key required for either.
+async function translateText(text, targetCode, signal) {
+  const q = text.trim();
+  if (!q) return "";
+
+  // 1) Google translate (gtx). sl=auto detects the source language.
+  try {
+    const url =
+      "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" +
+      encodeURIComponent(targetCode) +
+      "&dt=t&q=" +
+      encodeURIComponent(q);
+    const res = await fetch(url, { signal });
+    if (res.ok) {
+      const data = await res.json();
+      // data[0] is an array of [translatedSegment, originalSegment, …] chunks.
+      const out = Array.isArray(data && data[0])
+        ? data[0].map((seg) => (seg && seg[0]) || "").join("")
+        : "";
+      if (out.trim()) return out;
+    }
+  } catch (e) {
+    if (e && e.name === "AbortError") throw e;
+    // any other failure → fall through to MyMemory
+  }
+
+  // 2) MyMemory fallback. It has no reliable auto-detect, so assume English
+  // source (the common case for text typed into this demo).
+  const url =
+    "https://api.mymemory.translated.net/get?q=" +
+    encodeURIComponent(q) +
+    "&langpair=en|" +
+    encodeURIComponent(targetCode);
+  const res = await fetch(url, { signal });
+  if (!res.ok)
+    throw new Error("translation service unavailable (" + res.status + ")");
+  const data = await res.json();
+  const out = data && data.responseData && data.responseData.translatedText;
+  if (!out) throw new Error("no translation returned");
+  return out;
+}
+
+function Section10MultilingualTokens() {
+  const [activeId, setActiveId] = useState("en");
+  const [text, setText] = useState(LANGUAGE_SAMPLES[0].text);
+  const [tokenizers, setTokenizers] = useState({});
+  const [tkLoading, setTkLoading] = useState({});
+  const [tkError, setTkError] = useState({});
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState(null);
+  const translateReqRef = useRef(0);
+  const translateAbortRef = useRef(null);
+
+  // text is "custom" once the user types something that no longer matches
+  // the currently-loaded sample. Used to dim chip highlights + show a badge.
+  const activeSample = LANGUAGE_SAMPLES.find((s) => s.id === activeId);
+  const isCustom = !!activeSample && text !== activeSample.text;
+
+  useEffect(() => {
+    let cancelled = false;
+    HF_MODELS.forEach(async (m) => {
+      if (tokenizerCache[m.id]) return;
+      setTkLoading((s) => ({ ...s, [m.id]: true }));
+      try {
+        const tk = await AutoTokenizer.from_pretrained(m.id);
+        tokenizerCache[m.id] = tk;
+        if (!cancelled) setTokenizers((t) => ({ ...t, [m.id]: tk }));
+      } catch (e) {
+        console.error(e);
+        if (!cancelled)
+          setTkError((er) => ({ ...er, [m.id]: e?.message || String(e) }));
+      } finally {
+        if (!cancelled) setTkLoading((s) => ({ ...s, [m.id]: false }));
+      }
+    });
+    setTokenizers((t) => ({ ...t, ...tokenizerCache }));
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function pickSample(s) {
+    setActiveId(s.id);
+    setTranslateError(null);
+
+    // Not custom → text still matches a curated sample, so swap in this
+    // language's hand-written version (instant, highest quality).
+    if (!isCustom) {
+      setText(s.text);
+      return;
+    }
+
+    // Emoji isn't a real translation target — just load its canned sample.
+    if (s.id === "emoji") {
+      setText(s.text);
+      return;
+    }
+
+    // Custom text → translate it live into the picked language so the token
+    // counts compare the SAME meaning across languages. Cancel any in-flight
+    // request and tag this one so a stale response (from rapid chip clicks)
+    // can't overwrite newer text.
+    if (translateAbortRef.current) translateAbortRef.current.abort();
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+    const reqId = ++translateReqRef.current;
+
+    setTranslating(true);
+    try {
+      const translated = await translateText(text, s.id, controller.signal);
+      if (reqId === translateReqRef.current) setText(translated);
+    } catch (e) {
+      if (e && e.name === "AbortError") return; // superseded by a newer click
+      if (reqId === translateReqRef.current)
+        setTranslateError(e?.message || "translation failed");
+    } finally {
+      if (reqId === translateReqRef.current) setTranslating(false);
+    }
+  }
+
+  // Baseline = current text counted by GPT-2 tokenizer (English-heavy).
+  const tokenCounts = useMemo(() => {
+    const out = {};
+    for (const m of HF_MODELS) {
+      const tk = tokenizers[m.id];
+      if (!tk) continue;
+      try {
+        out[m.id] = tk.encode(text, { add_special_tokens: false }).length;
+      } catch {
+        out[m.id] = null;
+      }
+    }
+    return out;
+  }, [text, tokenizers]);
+
+  const allCounts = Object.values(tokenCounts).filter(
+    (n) => typeof n === "number"
+  );
+  const maxCount = allCounts.length > 0 ? Math.max(...allCounts) : 1;
+  const wordCount = text.trim().split(/\s+/).filter(Boolean).length || 1;
+
+  return (
+    <SectionCard
+      tint="bg-emerald-50 border-emerald-200"
+      number={6}
+      eyebrow="multilingual cost"
+      title="Why typing in your own language costs more"
+      intro="Tokens are the unit of compute. Most tokenizers were trained mostly on English. Pasting the same sentence in another language can use 2 to 10 times more tokens, which means 2 to 10x the price and latency. Pick a language and see for yourself."
+    >
+      <div className="flex items-baseline justify-between mb-2 gap-2 flex-wrap">
+        <label
+          htmlFor="multilingual-input"
+          className="text-sm font-semibold text-stone-700"
+        >
+          ✍️ Type or paste any text (any language)
+        </label>
+        {translating ? (
+          <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200">
+            translating…
+          </span>
+        ) : (
+          isCustom && (
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+              custom text · click a language to translate
+            </span>
+          )
+        )}
+      </div>
+      <textarea
+        id="multilingual-input"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        rows={3}
+        className="w-full bg-white border-2 border-stone-200 hover:border-stone-300 focus:border-accent rounded-2xl px-4 py-3 text-base text-stone-900 outline-none transition resize-y"
+        placeholder="Start typing here, or pick a sample below…"
+      />
+
+      <div className="mt-4 flex items-baseline justify-between gap-2 flex-wrap mb-2">
+        <span className="text-xs uppercase tracking-wider text-stone-500">
+          📚 Language samples
+          {isCustom && (
+            <span className="ml-2 normal-case tracking-normal text-stone-400 italic">
+              (click one to translate your text into it)
+            </span>
+          )}
+        </span>
+        {isCustom && activeSample && (
+          <button
+            type="button"
+            onClick={() => setText(activeSample.text)}
+            className="text-xs px-2.5 py-1 rounded-full bg-white border border-stone-300 text-stone-700 hover:border-accent hover:text-accent-deep transition font-semibold"
+          >
+            ↻ Load {activeSample.label} sample
+          </button>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-2 mb-1">
+        {LANGUAGE_SAMPLES.map((s) => (
+          <button
+            key={s.id}
+            onClick={() => pickSample(s)}
+            disabled={translating}
+            className={`px-3 py-1.5 rounded-full border-2 text-sm font-semibold transition disabled:opacity-50 disabled:cursor-wait ${
+              s.id === activeId
+                ? isCustom
+                  ? "border-stone-400 bg-stone-50 text-stone-700"
+                  : "border-accent bg-amber-50 text-stone-900 shadow-sm"
+                : "border-stone-200 bg-white text-stone-700 hover:border-accent-soft"
+            }`}
+            title={
+              isCustom
+                ? s.id === "emoji"
+                  ? "Load the emoji sample"
+                  : `Translate your text into ${s.label}`
+                : `Load the ${s.label} sample`
+            }
+          >
+            <span className="mr-1.5">{s.flag}</span>
+            {s.label}
+            {translating && s.id === activeId && (
+              <span className="ml-1.5 opacity-70">…</span>
+            )}
+          </button>
+        ))}
+      </div>
+      {translateError && (
+        <p className="mt-2 text-xs text-rose-600">
+          ⚠ {translateError} — translation services can rate-limit; try again in
+          a moment or edit the text manually.
+        </p>
+      )}
+
+      <div className="mt-5 bg-white rounded-2xl border-2 border-stone-200 p-4">
+        <div className="flex items-baseline justify-between mb-3">
+          <div className="text-xs uppercase tracking-wider text-stone-500">
+            Token count per model
+          </div>
+          <div className="text-xs text-stone-500 font-mono">
+            {wordCount} {wordCount === 1 ? "word" : "words"} of text
+          </div>
+        </div>
+        <div className="space-y-2.5">
+          {HF_MODELS.map((m) => {
+            const count = tokenCounts[m.id];
+            const loading = tkLoading[m.id];
+            const err = tkError[m.id];
+            if (count == null) {
+              return (
+                <div
+                  key={m.id}
+                  className="text-xs text-stone-400 italic flex justify-between"
+                >
+                  <span className="font-semibold text-stone-700">{m.label}</span>
+                  <span>
+                    {err
+                      ? `failed: ${err}`
+                      : loading
+                      ? "loading tokenizer…"
+                      : "…"}
+                  </span>
+                </div>
+              );
+            }
+            const ratio = count / wordCount;
+            const barWidth = maxCount > 0 ? (count / maxCount) * 100 : 0;
+            return (
+              <div key={m.id}>
+                <div className="flex items-baseline justify-between mb-1 text-sm">
+                  <span className="font-semibold text-stone-800">
+                    {m.label}
+                  </span>
+                  <span className="font-mono text-xs text-stone-600">
+                    {count} tokens · {ratio.toFixed(2)} per word
+                  </span>
+                </div>
+                <div className="h-3 bg-stone-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-emerald-300 to-emerald-500"
+                    style={{ width: `${barWidth}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="mt-5 pt-4 border-t border-stone-100 text-sm text-stone-700 leading-relaxed">
+          <div className="font-semibold text-stone-900 mb-1">
+            💸 Why this matters
+          </div>
+          <p>
+            APIs charge per token. If the same sentence is{" "}
+            <span className="font-mono">10</span> tokens in English and{" "}
+            <span className="font-mono">40</span> in Hindi, the Hindi user pays
+            4x more for identical output, and waits 4x longer. The newer
+            multilingual tokenizers (Qwen, SmolLM2) close this gap a lot, but
+            older English-first tokenizers (GPT-2, DistilGPT-2) have not.
+          </p>
+        </div>
+      </div>
+
+      <Caption>
+        This is a real fairness issue in commercial AI. Tokenizers trained
+        mainly on English text encode English compactly (often 1 word ≈ 1
+        token) but treat other languages letter-by-letter, sometimes
+        byte-by-byte. Users typing in Hindi or Chinese effectively pay a tax
+        for using their own language. That's why "low-resource language"
+        support is an active research area, not just a translation problem.
+      </Caption>
+    </SectionCard>
+  );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 11, SENTIMENT NEURAL NETWORK VISUALIZER (Advanced)
+// ════════════════════════════════════════════════════════════════════════════
+
+const SENTIMENT_MODEL_ID =
+  "Xenova/distilbert-base-uncased-finetuned-sst-2-english";
+
+const SENTIMENT_EXAMPLES = [
+  "I love this movie, it was absolutely amazing!",
+  "Worst experience ever. Terrible food and rude staff.",
+  "It was okay I guess, nothing special.",
+  "Stunning visuals and a heartbreaking story.",
+  "Boring, predictable, way too long.",
+  "Surprisingly delightful, especially the second half.",
+];
+
+// Simple deterministic pseudo-random based on a string, so edge "weights" in
+// the diagram stay stable per input (no flicker on re-render).
+function hashStr(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function seededRand(seed) {
+  let x = seed || 1;
+  return () => {
+    x = Math.imul(x ^ (x >>> 15), 2246822507);
+    x = Math.imul(x ^ (x >>> 13), 3266489909);
+    x ^= x >>> 16;
+    return (x >>> 0) / 4294967296;
+  };
+}
+
+const DEFAULT_DECISION_PARAMS = { temperature: 1, posBias: 0, neutralZone: 0 };
+
+function Section11SentimentNet() {
+  const [text, setText] = useState(SENTIMENT_EXAMPLES[0]);
+  const [status, setStatus] = useState("idle"); // idle | loading | running
+  const [progress, setProgress] = useState(0);
+  const [progressLabel, setProgressLabel] = useState("");
+  const [error, setError] = useState(null);
+  // Raw model output, only changes on Analyze.
+  const [rawResult, setRawResult] = useState(null);
+  // Decision parameters applied AFTER the model — change live without re-running.
+  const [params, setParams] = useState(DEFAULT_DECISION_PARAMS);
+  const [animKey, setAnimKey] = useState(0);
+
+  async function analyze() {
+    if (!text.trim()) return;
+    setError(null);
+    setStatus("loading");
+    setProgressLabel("preparing…");
+    setProgress(0);
+    try {
+      // The worker tokenizes, runs the DistilBERT forward pass, and returns
+      // plain data: per-token list, raw logits, and the label names.
+      const result = await llm.classify(
+        { modelId: SENTIMENT_MODEL_ID, dtype: "q8", text },
+        {
+          onProgress: (p) => {
+            if (p.file) {
+              const pct = Math.round(p.progress ?? 0);
+              setProgress(pct);
+              setProgressLabel(`downloading ${p.file}, ${pct}%`);
+            }
+          },
+          onReady: () => setStatus("running"),
+        }
+      ).promise;
+
+      setRawResult(result); // { tokens, rawLogits, labels }
+      // Start each new sentence from neutral dials — otherwise a big bias left
+      // over from a confident sentence would silently pre-flip a softer one.
+      setParams(DEFAULT_DECISION_PARAMS);
+      setAnimKey((k) => k + 1);
+      setStatus("idle");
+    } catch (e) {
+      console.error(e);
+      setError(e?.message || String(e));
+      setStatus("idle");
+    }
+  }
+
+  // Apply temperature + positive bias to the raw logits, run softmax,
+  // then check the neutral-zone gap to decide whether to mark as NEUTRAL.
+  const display = useMemo(() => {
+    if (!rawResult) return null;
+    const { tokens, rawLogits, labels } = rawResult;
+    const posIdx = labels.findIndex((l) => l === "POSITIVE");
+    const T = Math.max(0.05, params.temperature);
+
+    const adjLogits = rawLogits.map((l, i) => {
+      let v = l;
+      if (i === posIdx) v += params.posBias;
+      return v / T;
+    });
+
+    const maxL = Math.max(...adjLogits);
+    const exps = adjLogits.map((l) => Math.exp(l - maxL));
+    const sumExps = exps.reduce((a, b) => a + b, 0);
+    const probs = exps.map((e) => e / sumExps);
+
+    const sorted = [...probs].sort((a, b) => b - a);
+    const gap = sorted[0] - sorted[1];
+    const isNeutral = params.neutralZone > 0 && gap < params.neutralZone;
+    const prediction = probs.indexOf(Math.max(...probs));
+
+    return {
+      tokens,
+      labels,
+      rawLogits,
+      adjLogits,
+      exps,
+      sumExps,
+      probs,
+      prediction,
+      isNeutral,
+      gap,
+    };
+  }, [rawResult, params]);
+
+  // The original (no slider edits) prediction — used to compare against display.
+  const original = useMemo(() => {
+    if (!rawResult) return null;
+    const { rawLogits, labels } = rawResult;
+    const maxL = Math.max(...rawLogits);
+    const exps = rawLogits.map((l) => Math.exp(l - maxL));
+    const sumExps = exps.reduce((a, b) => a + b, 0);
+    const probs = exps.map((e) => e / sumExps);
+    return {
+      prediction: probs.indexOf(Math.max(...probs)),
+      label: labels[probs.indexOf(Math.max(...probs))],
+      probs,
+    };
+  }, [rawResult]);
+
+  // Auto-scale the Positive-bias slider to THIS sentence's confidence. To flip
+  // the verdict, posBias must cross the raw NEG−POS logit gap; SST-2 is often
+  // very confident (gap 5–10+), so a fixed ±10 can't override it. Sizing the
+  // range to the gap (+ headroom) guarantees the extremes always flip, which is
+  // the whole point of the demo. Floor at ±5 so soft sentences still feel live.
+  const biasRange = useMemo(() => {
+    if (!rawResult) return 10;
+    const posIdx = rawResult.labels.findIndex((l) => l === "POSITIVE");
+    const negIdx = rawResult.labels.findIndex((l) => l === "NEGATIVE");
+    if (posIdx < 0 || negIdx < 0) return 10;
+    const rawGap = Math.abs(
+      rawResult.rawLogits[negIdx] - rawResult.rawLogits[posIdx]
+    );
+    return Math.max(5, Math.ceil(rawGap) + 2);
+  }, [rawResult]);
+
+  const busy = status !== "idle";
+  const paramsChanged =
+    params.temperature !== DEFAULT_DECISION_PARAMS.temperature ||
+    params.posBias !== DEFAULT_DECISION_PARAMS.posBias ||
+    params.neutralZone !== DEFAULT_DECISION_PARAMS.neutralZone;
+  const decisionChanged =
+    display &&
+    original &&
+    (display.isNeutral || display.prediction !== original.prediction);
+
+  return (
+    <SectionCard
+      tint="bg-indigo-50 border-indigo-200"
+      number={12}
+      eyebrow="expert · neural network"
+      title="Watch a neural network make a decision"
+      intro="Every Transformer ends the same way: layers crunch your text into numbers, the final layer produces one raw score (logit) per possible answer, and softmax turns those scores into a probability distribution. Here it is live, on a real DistilBERT sentiment classifier running in your browser. Then play with the decision dials below to see how post-processing changes the verdict."
+    >
+      <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
+        💬 Try a sentence (click to load)
+      </div>
+      <div className="flex flex-wrap gap-2 mb-4">
+        {SENTIMENT_EXAMPLES.map((ex) => (
+          <button
+            key={ex}
+            onClick={() => setText(ex)}
+            disabled={busy}
+            className={`text-left px-3 py-1.5 rounded-full border-2 text-xs font-mono transition disabled:opacity-50 ${
+              text === ex
+                ? "border-accent bg-amber-50 text-stone-900 shadow-sm"
+                : "border-stone-200 bg-white text-stone-700 hover:border-accent-soft"
+            }`}
+          >
+            "{ex.length > 50 ? ex.slice(0, 50) + "…" : ex}"
+          </button>
+        ))}
+      </div>
+
+      <label
+        htmlFor="sentiment-input"
+        className="block text-sm font-semibold text-stone-700 mb-2"
+      >
+        ✍️ Or type your own
+      </label>
+      <textarea
+        id="sentiment-input"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        rows={2}
+        disabled={busy}
+        className="w-full bg-white border-2 border-stone-200 hover:border-stone-300 focus:border-accent rounded-2xl px-4 py-3 text-base text-stone-900 outline-none transition disabled:opacity-60 resize-y"
+        placeholder="Write a sentence to classify…"
+      />
+
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <button
+          onClick={analyze}
+          disabled={busy || !text.trim()}
+          className="px-5 py-2.5 rounded-full bg-accent text-white font-semibold shadow-sm hover:bg-accent-deep transition disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {status === "loading"
+            ? "loading model…"
+            : status === "running"
+            ? "running…"
+            : "🧠 Analyze"}
+        </button>
+        {error && (
+          <span className="text-xs text-rose-700 font-mono">⚠ {error}</span>
+        )}
+      </div>
+
+      {status === "loading" && (
+        <div className="mt-3 bg-white rounded-2xl border border-stone-200 p-3">
+          <div className="text-xs text-stone-600 mb-1">{progressLabel}</div>
+          <div className="h-1.5 bg-stone-100 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-accent-soft to-accent transition-all duration-200"
+              style={{ width: `${progress}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {display && (
+        <>
+          {/* Decision controls — re-shape logits without re-running the model */}
+          <div className="mt-6 bg-white rounded-2xl border-2 border-stone-200 p-4">
+            <div className="flex items-baseline justify-between mb-3 gap-2 flex-wrap">
+              <div className="text-xs uppercase tracking-wider text-stone-500">
+                🎛️ Decision dials (change how the output gets interpreted, no re-run needed)
+              </div>
+              {paramsChanged && (
+                <button
+                  onClick={() => setParams(DEFAULT_DECISION_PARAMS)}
+                  className="text-xs text-stone-500 hover:text-accent-deep underline underline-offset-2"
+                >
+                  reset to defaults
+                </button>
+              )}
+            </div>
+            <DecisionDial
+              label="Temperature"
+              symbol="T"
+              value={params.temperature}
+              min={0.1}
+              max={3}
+              step={0.05}
+              fmt={(v) => v.toFixed(2)}
+              onChange={(v) => setParams((p) => ({ ...p, temperature: v }))}
+              tip="Divides logits before softmax. Low T (e.g. 0.3) sharpens, the model becomes very confident. High T (e.g. 2.0) flattens, predictions get closer to 50/50."
+            />
+            <DecisionDial
+              label="Positive bias"
+              symbol="b"
+              value={params.posBias}
+              min={-biasRange}
+              max={biasRange}
+              step={0.1}
+              fmt={(v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2))}
+              onChange={(v) => setParams((p) => ({ ...p, posBias: v }))}
+              tip="Adds a constant to the POSITIVE logit before softmax: drag right to push toward POSITIVE, left toward NEGATIVE. The slider auto-scales to this sentence, so dragging it to either end is always enough to flip the verdict — watch the result below change."
+            />
+            <DecisionDial
+              label="Neutral zone"
+              symbol="δ"
+              value={params.neutralZone}
+              min={0}
+              max={0.95}
+              step={0.01}
+              fmt={(v) => v.toFixed(2)}
+              onChange={(v) => setParams((p) => ({ ...p, neutralZone: v }))}
+              tip="If the gap between top probability and runner-up is smaller than this, mark the output as NEUTRAL instead of picking a side. 0 disables this."
+            />
+            <div className="mt-2 text-[11px] text-stone-500 font-mono space-y-0.5">
+              <div>
+                current gap between top two probabilities ={" "}
+                <span className="text-stone-700">{display.gap.toFixed(3)}</span>
+                {display.isNeutral && (
+                  <span className="ml-2 text-amber-700">
+                    &lt; δ → forced NEUTRAL
+                  </span>
+                )}
+              </div>
+              {(() => {
+                // Positive-bias value at which POSITIVE and NEGATIVE tie. Past
+                // it the verdict flips; the slider's range always covers it.
+                const posIdx = rawResult.labels.findIndex(
+                  (l) => l === "POSITIVE"
+                );
+                const negIdx = rawResult.labels.findIndex(
+                  (l) => l === "NEGATIVE"
+                );
+                if (posIdx < 0 || negIdx < 0) return null;
+                const flipAt =
+                  rawResult.rawLogits[negIdx] - rawResult.rawLogits[posIdx];
+
+                if (display.isNeutral) {
+                  return (
+                    <div className="text-amber-700">
+                      neutral-zone dial is overriding the verdict — lower δ to
+                      let POSITIVE / NEGATIVE through.
+                    </div>
+                  );
+                }
+                // Model leans NEGATIVE at bias 0 (flipAt &gt; 0) → push bias up
+                // to reach POSITIVE; leans POSITIVE (flipAt &lt; 0) → push down.
+                if (flipAt > 0) {
+                  const flipped = params.posBias > flipAt;
+                  return (
+                    <div className={flipped ? "text-emerald-700" : "text-stone-600"}>
+                      {flipped
+                        ? `flipped to POSITIVE ✓ (bias passed +${flipAt.toFixed(
+                            2
+                          )})`
+                        : `set Positive bias to about +${flipAt.toFixed(
+                            2
+                          )} or higher to flip this to POSITIVE`}
+                    </div>
+                  );
+                }
+                const flipped = params.posBias < flipAt;
+                return (
+                  <div className={flipped ? "text-rose-700" : "text-stone-600"}>
+                    {flipped
+                      ? `flipped to NEGATIVE ✓ (bias passed ${flipAt.toFixed(
+                          2
+                        )})`
+                      : `set Positive bias to about ${flipAt.toFixed(
+                          2
+                        )} or lower to flip this to NEGATIVE`}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+
+          <div className="mt-6">
+            <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
+              🕸️ The network (real tokens + real output, hidden layers
+              illustrated)
+            </div>
+            <SentimentNetworkDiagram result={display} animKey={animKey} />
+          </div>
+
+          <div className="mt-6">
+            <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
+              🔬 The softmax math (after your decision dials)
+            </div>
+            <SoftmaxBreakdown
+              result={display}
+              animKey={`${animKey}-${params.temperature}-${params.posBias}-${params.neutralZone}`}
+            />
+          </div>
+
+          <div className="mt-5 bg-white rounded-2xl border-2 border-stone-200 p-4 text-sm">
+            {(() => {
+              const now = display.isNeutral
+                ? "NEUTRAL"
+                : display.labels[display.prediction];
+              const nowPositive =
+                !display.isNeutral &&
+                display.labels[display.prediction] === "POSITIVE";
+              const nowColor = display.isNeutral
+                ? "text-stone-600"
+                : nowPositive
+                ? "text-emerald-700"
+                : "text-rose-700";
+              return (
+                <>
+                  <span className="text-stone-500">Final prediction: </span>
+                  {/* key on the verdict so the badge re-pops every time it flips */}
+                  <span
+                    key={now}
+                    className={`inline-block font-bold animate-popUp ${nowColor}`}
+                  >
+                    {now}
+                  </span>
+                  <span className="ml-2 text-stone-600 font-mono text-xs">
+                    (top prob {(Math.max(...display.probs) * 100).toFixed(1)}%
+                    {display.isNeutral &&
+                      `, gap only ${display.gap.toFixed(3)}`}
+                    )
+                  </span>
+                  {decisionChanged && (
+                    <div
+                      key={`flip-${now}`}
+                      className="mt-3 rounded-xl border-2 border-amber-300 bg-amber-50 p-3 animate-popUp"
+                    >
+                      <div className="font-bold text-stone-900 flex items-center gap-2 flex-wrap">
+                        <span
+                          className={
+                            original.label === "POSITIVE"
+                              ? "text-emerald-700"
+                              : "text-rose-700"
+                          }
+                        >
+                          {original.label}
+                        </span>
+                        <span className="text-stone-400">→</span>
+                        <span className={nowColor}>{now}</span>
+                        <span className="ml-1 text-amber-800">
+                          you flipped the verdict!
+                        </span>
+                      </div>
+                      <div className="mt-1 text-xs text-stone-700 leading-snug">
+                        On its own the model read this as{" "}
+                        <b>{original.label}</b> and was{" "}
+                        {(
+                          original.probs[original.prediction] * 100
+                        ).toFixed(0)}
+                        % sure. You didn't change the model — you changed how
+                        its answer gets interpreted, and that was enough to
+                        report <b>{now}</b> instead.
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+        </>
+      )}
+
+      <Caption>
+        Behind the scenes: DistilBERT (a 67MB compressed Transformer)
+        embedded your tokens into 768-dimensional vectors, ran them through
+        6 transformer layers of attention + feed-forward math, took the
+        [CLS] vector at the end, and projected it to{" "}
+        <span className="font-mono">{display?.labels.length ?? 2}</span> raw
+        scores. Those are the logits. Softmax (exp, normalize) turns them
+        into probabilities. The dials above are post-processing tricks that
+        real systems often layer on top: temperature scaling, class bias
+        terms, and abstention thresholds. The model didn't change, but the
+        verdict can flip.
+      </Caption>
+    </SectionCard>
+  );
+}
+
+function DecisionDial({ label, symbol, value, min, max, step, fmt, onChange, tip }) {
+  return (
+    <div className="mb-3 last:mb-0">
+      <div className="flex items-center justify-between mb-1 gap-2">
+        <label className="text-sm font-semibold text-stone-800">
+          {label}{" "}
+          <span className="font-mono text-stone-500 font-normal">({symbol})</span>
+        </label>
+        <span className="font-mono text-sm text-accent-deep font-bold">
+          {fmt(value)}
+        </span>
+      </div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(parseFloat(e.target.value))}
+        className="w-full"
+      />
+      <div className="text-xs text-stone-600 mt-1 leading-snug italic">{tip}</div>
+    </div>
+  );
+}
+
+function SentimentNetworkDiagram({ result, animKey }) {
+  const { tokens, adjLogits, probs, labels, prediction, isNeutral } = result;
+  // Cap tokens shown so the diagram stays readable on long inputs.
+  const MAX_TOKENS = 9;
+  const shown =
+    tokens.length <= MAX_TOKENS
+      ? tokens
+      : [
+          ...tokens.slice(0, 4),
+          { id: -1, text: `+${tokens.length - 7} more`, ellipsis: true },
+          ...tokens.slice(-3),
+        ];
+
+  const W = 880;
+  const H = 400;
+  const INPUT_X = 70;
+  const HIDDEN_XS = [230, 380, 530];
+  const OUTPUT_X = 680;
+  const HIDDEN_PER_COL = 5;
+
+  const yFor = (i, n) =>
+    n === 1 ? H / 2 : 40 + (i * (H - 80)) / (n - 1);
+
+  // Real outputs occupy upper 70% so the virtual NEUTRAL node has clear
+  // vertical separation below them.
+  const yForOutputs = (i, n) => {
+    const top = 55;
+    const bot = H - 130;
+    return n === 1 ? (top + bot) / 2 : top + (i * (bot - top)) / (n - 1);
+  };
+
+  const inputPos = shown.map((_, i) => ({ x: INPUT_X, y: yFor(i, shown.length) }));
+  const hiddenPos = HIDDEN_XS.map((x) =>
+    Array(HIDDEN_PER_COL)
+      .fill(0)
+      .map((_, i) => ({ x, y: yFor(i, HIDDEN_PER_COL) }))
+  );
+  const outputPos = labels.map((_, i) => ({
+    x: OUTPUT_X,
+    y: yForOutputs(i, labels.length),
+  }));
+  // Virtual NEUTRAL "third output" — sits well below the real outputs.
+  const neutralPos = { x: OUTPUT_X, y: H - 40 };
+
+  // Stable per-input pseudo-random for "edge weights" (visual only).
+  const rand = useMemo(
+    () => seededRand(hashStr(tokens.map((t) => t.id).join(","))),
+    [tokens]
+  );
+  const weights = useMemo(() => {
+    const out = {
+      e1: inputPos.map(() => hiddenPos[0].map(() => rand() * 0.7 + 0.1)),
+      e2: hiddenPos[0].map(() => hiddenPos[1].map(() => rand() * 0.7 + 0.1)),
+      e3: hiddenPos[1].map(() => hiddenPos[2].map(() => rand() * 0.7 + 0.1)),
+      e4: hiddenPos[2].map(() => outputPos.map(() => rand() * 0.7 + 0.1)),
+      eN: hiddenPos[2].map(() => rand() * 0.5 + 0.2),
+    };
+    // Boost edges into the winning output (or NEUTRAL) so the "path to the
+    // answer" visually emphasizes itself.
+    if (isNeutral) {
+      out.e4 = out.e4.map((row) => row.map((w) => w * 0.3));
+      out.eN = out.eN.map((w) => Math.min(1, w + 0.45));
+    } else {
+      out.e4 = out.e4.map((row) =>
+        row.map((w, j) => (j === prediction ? Math.min(1, w + 0.4) : w * 0.35))
+      );
+      out.eN = out.eN.map((w) => w * 0.25);
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tokens, prediction, isNeutral]);
+
+  function edgeLine(a, b, w, key, delay) {
+    const opacity = 0.1 + w * 0.6;
+    const stroke = w > 0.55 ? "#6366f1" : "#a5b4fc";
+    return (
+      <line
+        key={key}
+        x1={a.x}
+        y1={a.y}
+        x2={b.x}
+        y2={b.y}
+        stroke={stroke}
+        strokeOpacity={opacity}
+        strokeWidth={0.4 + w * 1.8}
+        style={{
+          animation: `nnEdgeIn 600ms ease-out both`,
+          animationDelay: `${delay}ms`,
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="bg-white rounded-2xl border-2 border-stone-200 p-3 overflow-x-auto">
+      <style>{`
+        @keyframes nnEdgeIn {
+          from { stroke-opacity: 0; stroke-dasharray: 4 6; }
+          to   { stroke-opacity: var(--target, 0.5); stroke-dasharray: 0 0; }
+        }
+        @keyframes nnNodeIn {
+          from { opacity: 0; transform: scale(0.4); }
+          to   { opacity: 1; transform: scale(1); }
+        }
+        .nn-node {
+          transform-origin: center;
+          animation: nnNodeIn 320ms cubic-bezier(0.34,1.56,0.64,1) both;
+        }
+        @keyframes nnPulse {
+          0%   { offset-distance: 0%;   opacity: 0; }
+          10%  { opacity: 1; }
+          90%  { opacity: 1; }
+          100% { offset-distance: 100%; opacity: 0; }
+        }
+      `}</style>
+      <svg
+        key={animKey}
+        viewBox={`0 0 ${W} ${H}`}
+        className="w-full h-auto"
+        preserveAspectRatio="xMidYMid meet"
+      >
+        {/* Column labels */}
+        <g className="text-[11px] fill-stone-500 font-mono">
+          <text x={INPUT_X} y={20} textAnchor="middle">tokens</text>
+          <text x={HIDDEN_XS[0]} y={20} textAnchor="middle">hidden 1</text>
+          <text x={HIDDEN_XS[1]} y={20} textAnchor="middle">hidden 2</text>
+          <text x={HIDDEN_XS[2]} y={20} textAnchor="middle">hidden 3</text>
+          <text x={OUTPUT_X} y={20} textAnchor="middle">logits</text>
+        </g>
+
+        {/* Edges: input → hidden1 */}
+        {inputPos.map((a, i) =>
+          hiddenPos[0].map((b, j) =>
+            edgeLine(a, b, weights.e1[i][j], `e1-${i}-${j}`, 50 + i * 20)
+          )
+        )}
+        {/* Edges: hidden1 → hidden2 */}
+        {hiddenPos[0].map((a, i) =>
+          hiddenPos[1].map((b, j) =>
+            edgeLine(a, b, weights.e2[i][j], `e2-${i}-${j}`, 180 + i * 20)
+          )
+        )}
+        {/* Edges: hidden2 → hidden3 */}
+        {hiddenPos[1].map((a, i) =>
+          hiddenPos[2].map((b, j) =>
+            edgeLine(a, b, weights.e3[i][j], `e3-${i}-${j}`, 320 + i * 20)
+          )
+        )}
+        {/* Edges: hidden3 → output (highlight path to winner) */}
+        {hiddenPos[2].map((a, i) =>
+          outputPos.map((b, j) =>
+            edgeLine(a, b, weights.e4[i][j], `e4-${i}-${j}`, 460 + i * 20)
+          )
+        )}
+
+        {/* Input nodes — real tokens */}
+        {inputPos.map((p, i) => {
+          const tok = shown[i];
+          const isCls = tok.text === "[CLS]" || tok.text === "·[CLS]";
+          const isSep = tok.text === "[SEP]" || tok.text === "·[SEP]";
+          const isSpecial = tok.special || isCls || isSep;
+          return (
+            <g key={`tok-${i}`} className="nn-node" style={{ animationDelay: `${i * 60}ms` }}>
+              <circle
+                cx={p.x}
+                cy={p.y}
+                r={14}
+                fill={isSpecial ? "#fef3c7" : "#fff"}
+                stroke={isSpecial ? "#f59e0b" : "#94a3b8"}
+                strokeWidth={2}
+              />
+              <text
+                x={p.x + 22}
+                y={p.y + 4}
+                className="text-[12px] fill-stone-800 font-mono"
+              >
+                {tok.text.length > 12 ? tok.text.slice(0, 12) + "…" : tok.text}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Hidden nodes */}
+        {hiddenPos.map((col, ci) =>
+          col.map((p, i) => (
+            <circle
+              key={`h-${ci}-${i}`}
+              cx={p.x}
+              cy={p.y}
+              r={10}
+              fill="#eef2ff"
+              stroke="#6366f1"
+              strokeWidth={1.5}
+              className="nn-node"
+              style={{ animationDelay: `${150 + ci * 130 + i * 30}ms` }}
+            />
+          ))
+        )}
+
+        {/* Edges: hidden3 → NEUTRAL virtual node */}
+        {hiddenPos[2].map((a, i) =>
+          edgeLine(a, neutralPos, weights.eN[i], `eN-${i}`, 540 + i * 20)
+        )}
+
+        {/* Output nodes — real logits (dimmed when NEUTRAL wins) */}
+        {outputPos.map((p, i) => {
+          const winner = !isNeutral && i === prediction;
+          const isPositive = labels[i] === "POSITIVE";
+          const fill = winner
+            ? isPositive
+              ? "#d1fae5"
+              : "#fee2e2"
+            : isNeutral
+            ? "#f5f5f4"
+            : "#ffffff";
+          const stroke = winner
+            ? isPositive
+              ? "#059669"
+              : "#dc2626"
+            : "#94a3b8";
+          const opacity = isNeutral ? 0.45 : 1;
+          return (
+            <g
+              key={`out-${i}`}
+              className="nn-node"
+              opacity={opacity}
+              style={{ animationDelay: `${550 + i * 80}ms` }}
+            >
+              <circle
+                cx={p.x}
+                cy={p.y}
+                r={winner ? 18 : 14}
+                fill={fill}
+                stroke={stroke}
+                strokeWidth={winner ? 3 : 2}
+              />
+              <text
+                x={p.x}
+                y={p.y + 4}
+                textAnchor="middle"
+                className={`text-[10px] font-bold ${
+                  winner ? (isPositive ? "fill-emerald-700" : "fill-rose-700") : "fill-stone-500"
+                }`}
+              >
+                {labels[i].slice(0, 3)}
+              </text>
+              <text
+                x={p.x + 30}
+                y={p.y - 2}
+                className="text-[12px] fill-stone-800 font-mono"
+              >
+                {labels[i]}
+              </text>
+              <text
+                x={p.x + 30}
+                y={p.y + 12}
+                className="text-[11px] fill-stone-500 font-mono"
+              >
+                logit = {adjLogits[i].toFixed(2)} → {(probs[i] * 100).toFixed(1)}%
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Virtual NEUTRAL output — wins when isNeutral */}
+        <g
+          className="nn-node"
+          style={{ animationDelay: `${700}ms` }}
+          opacity={isNeutral ? 1 : 0.55}
+        >
+          <circle
+            cx={neutralPos.x}
+            cy={neutralPos.y}
+            r={isNeutral ? 16 : 11}
+            fill={isNeutral ? "#fef3c7" : "#f5f5f4"}
+            stroke={isNeutral ? "#d97706" : "#a8a29e"}
+            strokeWidth={isNeutral ? 3 : 1.5}
+            strokeDasharray={isNeutral ? "0" : "3 3"}
+          />
+          <text
+            x={neutralPos.x}
+            y={neutralPos.y + 4}
+            textAnchor="middle"
+            className={`text-[10px] font-bold ${
+              isNeutral ? "fill-amber-700" : "fill-stone-500"
+            }`}
+          >
+            ?
+          </text>
+          <text
+            x={neutralPos.x + 30}
+            y={neutralPos.y - 2}
+            className={`text-[12px] font-mono ${
+              isNeutral ? "fill-amber-800 font-semibold" : "fill-stone-500"
+            }`}
+          >
+            NEUTRAL
+          </text>
+          <text
+            x={neutralPos.x + 30}
+            y={neutralPos.y + 12}
+            className="text-[10px] fill-stone-500 font-mono italic"
+          >
+            {isNeutral ? "gap below δ" : "virtual class (off)"}
+          </text>
+        </g>
+
+        {/* Travelling pulse along the path to the winner */}
+        {(() => {
+          const argmax = (arr) =>
+            arr.reduce((bi, v, i, a) => (v > a[bi] ? i : bi), 0);
+          const h1 = argmax(weights.e1[0]);
+          const h2 = argmax(weights.e2[h1]);
+          const h3 = argmax(weights.e3[h2]);
+          const target = isNeutral ? neutralPos : outputPos[prediction];
+          const pulse = [
+            inputPos[0],
+            hiddenPos[0][h1],
+            hiddenPos[1][h2],
+            hiddenPos[2][h3],
+            target,
+          ];
+          const d = `M ${pulse.map((p) => `${p.x} ${p.y}`).join(" L ")}`;
+          return (
+            <>
+              <path
+                d={d}
+                fill="none"
+                stroke={isNeutral ? "#d97706" : "#f97316"}
+                strokeOpacity={0.25}
+                strokeWidth={3}
+                strokeLinecap="round"
+              />
+              <circle
+                r={6}
+                fill={isNeutral ? "#d97706" : "#f97316"}
+                style={{
+                  offsetPath: `path("${d}")`,
+                  WebkitOffsetPath: `path("${d}")`,
+                  animation: "nnPulse 1600ms ease-in-out 600ms both",
+                }}
+              />
+            </>
+          );
+        })()}
+      </svg>
+    </div>
+  );
+}
+
+function SoftmaxBreakdown({ result, animKey }) {
+  const { adjLogits, rawLogits, probs, exps, sumExps, labels, prediction, isNeutral } = result;
+  const maxLogit = Math.max(...adjLogits);
+
+  return (
+    <div className="bg-white rounded-2xl border-2 border-stone-200 p-4">
+      <table className="w-full text-sm">
+        <thead>
+          <tr className="text-[10px] uppercase tracking-wider text-stone-500">
+            <th className="text-left font-semibold pb-2">class</th>
+            <th className="text-right font-semibold pb-2">
+              1. logit (after dials)
+            </th>
+            <th className="text-right font-semibold pb-2">
+              2. exp(logit − max)
+            </th>
+            <th className="text-right font-semibold pb-2">
+              3. ÷ sum = probability
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {labels.map((label, i) => {
+            const winner = !isNeutral && i === prediction;
+            const pct = probs[i] * 100;
+            const rawDiffers =
+              rawLogits && Math.abs(adjLogits[i] - rawLogits[i]) > 0.001;
+            return (
+              <tr
+                key={i}
+                className={`border-t border-stone-100 ${
+                  winner ? "bg-amber-50" : ""
+                }`}
+              >
+                <td className="py-2 font-semibold">
+                  <span
+                    className={
+                      label === "POSITIVE"
+                        ? "text-emerald-700"
+                        : "text-rose-700"
+                    }
+                  >
+                    {label}
+                  </span>
+                  {winner && (
+                    <span className="ml-2 text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-amber-200 text-amber-900">
+                      ← chosen
+                    </span>
+                  )}
+                </td>
+                <td className="py-2 text-right font-mono text-stone-700">
+                  {adjLogits[i].toFixed(3)}
+                  {rawDiffers && (
+                    <div className="text-[10px] text-stone-400 italic">
+                      raw {rawLogits[i].toFixed(2)}
+                    </div>
+                  )}
+                </td>
+                <td className="py-2 text-right font-mono text-stone-700">
+                  {exps[i].toFixed(3)}
+                </td>
+                <td className="py-2 text-right font-mono">
+                  <div className="inline-flex items-center gap-2">
+                    <div className="w-32 h-3 bg-stone-100 rounded-full overflow-hidden">
+                      <div
+                        key={`${animKey}-${i}`}
+                        className={`h-full ${
+                          winner
+                            ? "bg-gradient-to-r from-amber-300 to-accent"
+                            : "bg-stone-300"
+                        }`}
+                        style={{
+                          width: `${pct}%`,
+                          transition: "width 700ms ease-out",
+                        }}
+                      />
+                    </div>
+                    <span className="w-14 text-right text-stone-800">
+                      {pct.toFixed(1)}%
+                    </span>
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+          {isNeutral && (
+            <tr className="border-t border-stone-100 bg-amber-50">
+              <td className="py-2 font-semibold">
+                <span className="text-amber-700">NEUTRAL</span>
+                <span className="ml-2 text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-amber-200 text-amber-900">
+                  ← chosen (gap too small)
+                </span>
+              </td>
+              <td colSpan={3} className="py-2 text-right text-xs italic text-stone-600">
+                virtual class, triggered by neutral-zone (δ) dial
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+      <div className="mt-3 pt-3 border-t border-stone-100 text-xs text-stone-600 leading-relaxed">
+        <div>
+          <span className="font-semibold text-stone-800">Step 1:</span> The
+          final layer outputs one logit per class. Your dials reshape these:
+          temperature divides every logit, positive bias adds a constant to
+          POSITIVE. The numbers in the table reflect those edits.
+        </div>
+        <div className="mt-1">
+          <span className="font-semibold text-stone-800">Step 2:</span> We
+          subtract the max logit ({maxLogit.toFixed(2)}) before exp() so we
+          don't overflow, then exponentiate to make every value positive.
+        </div>
+        <div className="mt-1">
+          <span className="font-semibold text-stone-800">Step 3:</span> Divide
+          each by the sum ({sumExps.toFixed(3)}). Result: numbers that add to
+          1.0. The largest would normally be the model's answer.
+        </div>
+        <div className="mt-1">
+          <span className="font-semibold text-stone-800">Step 4 (your dial):</span>{" "}
+          If the gap between the top two probabilities is smaller than δ
+          (neutral zone), we override the pick and say NEUTRAL instead.
+          {isNeutral
+            ? " That's what just happened."
+            : " That didn't trigger this time."}
+        </div>
+      </div>
+    </div>
+  );
 }
