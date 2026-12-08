@@ -1,112 +1,29 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback, useLayoutEffect, useContext, createContext } from "react";
 import { createPortal } from "react-dom";
-// Main thread keeps ONLY the lightweight tokenizer API (used for the live
-// token-count demos). All heavy model inference runs in a Web Worker via
-// ./llmClient so it can never freeze the UI — see src/llmWorker.js.
-import { AutoTokenizer, env } from "@huggingface/transformers";
+// The browser runs no models and no tokenizers. Inference goes through
+// ./llmClient and tokenization through ./tokenizerClient, both of which call
+// the backend (../backend).
 import * as llm from "./llmClient";
-
-// Cache models in IndexedDB so the second load is instant.
-env.allowLocalModels = false;
-env.useBrowserCache = true;
+import { useTokenize } from "./tokenizerClient";
+import { device, isRisky, describeDevice, localCaution } from "./deviceProfile";
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 1, TOKENIZATION DATA
+// SECTION 1, TOKENIZATION
+//
+// This section uses the REAL GPT-2 tokenizer, the same one Sections 6 and 11
+// run. It used to use a hand-rolled heuristic that invented plausible-looking
+// splits ("apples" → appl + es), which disagreed with every real tokenizer and
+// got the token count wrong. Truthful splits are also the better lesson: the
+// pieces are statistical fragments, not syllables.
 // ════════════════════════════════════════════════════════════════════════════
 
-const CHUNK_TABLE = {
-  strawberries: ["straw", "berries"],
-  strawberry: ["straw", "berry"],
-  unbelievable: ["un", "believ", "able"],
-  pineapple: ["pine", "apple"],
-  watermelon: ["water", "melon"],
-  spaghetti: ["spag", "hetti"],
-  chocolate: ["choco", "late"],
-  breakfast: ["break", "fast"],
-  understand: ["under", "stand"],
-  understanding: ["under", "stand", "ing"],
-  wonderful: ["wonder", "ful"],
-  happiness: ["happi", "ness"],
-  beautiful: ["beauti", "ful"],
-  cheeseburger: ["cheese", "burger"],
-  basketball: ["basket", "ball"],
-  helicopter: ["heli", "copter"],
-  butterfly: ["butter", "fly"],
-  rainbow: ["rain", "bow"],
-  sunshine: ["sun", "shine"],
-  computer: ["comp", "uter"],
-  internet: ["inter", "net"],
-  airplane: ["air", "plane"],
-  birthday: ["birth", "day"],
-  homework: ["home", "work"],
-  weekend: ["week", "end"],
-  fireworks: ["fire", "works"],
-  jellyfish: ["jelly", "fish"],
-  hopscotch: ["hop", "scotch"],
-};
-
-const COMMON_WORDS = new Set([
-  "i", "a", "an", "the", "is", "am", "are", "was", "were", "be", "been",
-  "do", "does", "did", "have", "has", "had", "and", "or", "but", "if",
-  "to", "of", "in", "on", "at", "by", "for", "with", "from", "as", "so",
-  "we", "you", "he", "she", "it", "they", "me", "us", "him", "her", "them",
-  "my", "your", "his", "our", "their", "this", "that", "these", "those",
-  "love", "like", "want", "see", "know", "think", "eat", "eating", "go",
-  "going", "make", "made", "say", "said", "tell", "told", "get", "got",
-  "good", "bad", "big", "small", "old", "new", "fast", "slow", "hot",
-  "cold", "fun", "cool", "nice", "best", "worst", "more", "less", "very",
-  "really", "just", "still", "yet", "now", "then", "here", "there", "when",
-  "where", "why", "how", "what", "who", "which",
-  "cat", "dog", "fish", "bird", "tree", "house", "car", "book", "food",
-  "water", "fire", "sun", "moon", "star", "rain", "snow", "wind", "earth",
-  "sky", "sea", "river", "mountain", "city", "road", "park", "school",
-]);
-
-function tokenize(text) {
-  const pieces = text.match(/[A-Za-z']+|[.,!?;:]/g) || [];
-  const out = [];
-  for (const raw of pieces) {
-    if (/^[.,!?;:]$/.test(raw)) {
-      out.push({ text: raw, kind: "punct" });
-      continue;
-    }
-    const lower = raw.toLowerCase();
-    if (CHUNK_TABLE[lower]) {
-      const parts = CHUNK_TABLE[lower];
-      const first = raw[0] === raw[0].toUpperCase()
-        ? parts[0][0].toUpperCase() + parts[0].slice(1)
-        : parts[0];
-      out.push({ text: first, kind: "chunk" });
-      for (let i = 1; i < parts.length; i++) out.push({ text: parts[i], kind: "chunk" });
-    } else if (COMMON_WORDS.has(lower)) {
-      out.push({ text: raw, kind: "word" });
-    } else {
-      if (raw.length <= 4) out.push({ text: raw, kind: "word" });
-      else splitUnknown(raw).forEach((p) => out.push({ text: p, kind: "chunk" }));
-    }
-  }
-  return out;
-}
-
-function splitUnknown(word) {
-  const parts = [];
-  let buf = "";
-  for (let i = 0; i < word.length; i++) {
-    buf += word[i];
-    if (buf.length >= 3 && i < word.length - 2) {
-      const next = word[i + 1] || "";
-      if (/[aeiouAEIOU]/.test(buf[buf.length - 1]) && /[^aeiouAEIOU]/.test(next)) {
-        parts.push(buf);
-        buf = "";
-      } else if (buf.length >= 4) {
-        parts.push(buf);
-        buf = "";
-      }
-    }
-  }
-  if (buf) parts.push(buf);
-  return parts.length ? parts : [word];
-}
+// Tokenized on the server (POST /api/tokenize). Each result is the decoded
+// surface string of each token id, in order. GPT-2 is byte-level BPE, so a
+// token that starts a new word carries its leading space. We keep that space
+// (callers render it as "·") because it is load-bearing: "apples" alone is
+// app+les, but " apples" mid-sentence is one single token.
+const TOKENIZER_ID = "Xenova/gpt2";
+const GPT2 = [TOKENIZER_ID];
 
 const CHUNK_PALETTE = [
   "bg-amber-100 text-amber-900 border-amber-200",
@@ -117,25 +34,18 @@ const CHUNK_PALETTE = [
   "bg-lime-100 text-lime-900 border-lime-200",
 ];
 
-// Mirrors the tokenize() decision tree so the caption picks the same chunks the
-// user actually sees on screen (bug fix: previously it claimed "eating" was 2
-// chunks because it skipped the COMMON_WORDS check).
-function chunksFor(word) {
-  const lower = word.toLowerCase();
-  if (CHUNK_TABLE[lower]) return CHUNK_TABLE[lower];
-  if (COMMON_WORDS.has(lower)) return [word];
-  if (lower.length <= 4) return [word];
-  return splitUnknown(word);
-}
-
-// Words the auto-demo cycles through, chosen because the splits are surprising.
+// Words the auto-demo cycles through. Their chunks are NOT written down here,
+// they are tokenized live (with a leading space, exactly as they would appear
+// mid-sentence), so this can never drift from the input box below.
+// Chosen for the arc they tell: two splits that look like tidy compound words,
+// then two that are plainly not syllables, then a long word that is a single
+// token, which is the point — familiarity decides, not length.
 const DEMO_WORDS = [
-  { whole: "strawberries", chunks: ["straw", "berries"] },
-  { whole: "unbelievable", chunks: ["un", "believ", "able"] },
-  { whole: "pineapple", chunks: ["pine", "apple"] },
-  { whole: "watermelon", chunks: ["water", "melon"] },
-  { whole: "basketball", chunks: ["basket", "ball"] },
-  { whole: "happiness", chunks: ["happi", "ness"] },
+  "watermelon",
+  "jellyfish",
+  "hippopotamus",
+  "grasshopper",
+  "encyclopedia",
 ];
 
 function sizeLabel(count) {
@@ -153,125 +63,68 @@ function sizeLabel(count) {
 
 const STARTING_WORDS = ["The", "best", "part", "of", "pizza", "is", "the"];
 
-const PREDICTIONS = {
-  the: [
-    { word: "cheese",    p: 45 },
-    { word: "crust",     p: 22 },
-    { word: "sauce",     p: 15 },
-    { word: "toppings",  p: 12 },
-    { word: "flavor",    p: 6 },
-  ],
-  cheese: [
-    { word: "and",       p: 35 },
-    { word: "melting",   p: 22 },
-    { word: "with",      p: 18 },
-    { word: "on",        p: 15 },
-    { word: "but",       p: 10 },
-  ],
-  crust: [
-    { word: "because",   p: 30 },
-    { word: "with",      p: 25 },
-    { word: "and",       p: 20 },
-    { word: "but",       p: 15 },
-    { word: "that",      p: 10 },
-  ],
-  sauce: [
-    { word: "and",       p: 32 },
-    { word: "with",      p: 25 },
-    { word: "made",      p: 18 },
-    { word: "because",   p: 15 },
-    { word: "of",        p: 10 },
-  ],
-  toppings: [
-    { word: "you",       p: 35 },
-    { word: "and",       p: 25 },
-    { word: "like",      p: 18 },
-    { word: "because",   p: 12 },
-    { word: "that",      p: 10 },
-  ],
-  flavor: [
-    { word: "of",        p: 40 },
-    { word: "that",      p: 22 },
-    { word: "but",       p: 18 },
-    { word: "you",       p: 12 },
-    { word: "and",       p: 8 },
-  ],
-  and: [
-    { word: "the",       p: 38 },
-    { word: "a",         p: 22 },
-    { word: "some",      p: 18 },
-    { word: "fresh",     p: 12 },
-    { word: "extra",     p: 10 },
-  ],
-  with: [
-    { word: "extra",     p: 32 },
-    { word: "fresh",     p: 25 },
-    { word: "a",         p: 20 },
-    { word: "lots",      p: 15 },
-    { word: "the",       p: 8 },
-  ],
-  on: [
-    { word: "top",       p: 42 },
-    { word: "the",       p: 28 },
-    { word: "a",         p: 15 },
-    { word: "every",     p: 10 },
-    { word: "your",      p: 5 },
-  ],
-  melting: [
-    { word: "into",      p: 38 },
-    { word: "all",       p: 22 },
-    { word: "perfectly", p: 18 },
-    { word: "over",      p: 12 },
-    { word: "down",      p: 10 },
-  ],
-  extra: [
-    { word: "cheese",    p: 40 },
-    { word: "sauce",     p: 22 },
-    { word: "toppings",  p: 18 },
-    { word: "pepperoni", p: 12 },
-    { word: "everything",p: 8 },
-  ],
-  fresh: [
-    { word: "basil",     p: 32 },
-    { word: "tomatoes",  p: 25 },
-    { word: "out",       p: 18 },
-    { word: "from",      p: 15 },
-    { word: "mozzarella",p: 10 },
-  ],
-  a: [
-    { word: "little",    p: 28 },
-    { word: "bit",       p: 22 },
-    { word: "lot",       p: 20 },
-    { word: "perfect",   p: 18 },
-    { word: "warm",      p: 12 },
-  ],
-  top: [
-    { word: "of",        p: 65 },
-    { word: ".",         p: 15 },
-    { word: "and",       p: 10 },
-    { word: "with",      p: 6 },
-    { word: "or",        p: 4 },
-  ],
-  of: [
-    { word: "the",       p: 45 },
-    { word: "a",         p: 22 },
-    { word: "every",     p: 15 },
-    { word: "all",       p: 10 },
-    { word: "your",      p: 8 },
-  ],
-};
+// Every sentence this demo can build, as a tiny "training set" of endings for
+// "The best part of pizza is the …", each with a weight for how common it is.
+// At each step the guesses are the next words of every ending that still
+// matches what has been picked so far, weighted and turned into percentages.
+// That is a miniature version of what a real model does: the guess depends on
+// the WHOLE sentence so far, and every path is a sentence a person would say.
+// (The old table only looked at the last word, so it looped "cheese and the
+// cheese and…" and could build nonsense like "toppings you the flavor".)
+const COMPLETIONS = [
+  ["cheese .", 10],
+  ["cheese because it melts .", 6],
+  ["cheese because it melts perfectly .", 3],
+  ["cheese because it stretches forever .", 3],
+  ["cheese because it is so gooey .", 3],
+  ["cheese because everyone loves it .", 4],
+  ["cheese because nothing beats it .", 3],
+  ["cheese when it is still hot .", 4],
+  ["cheese when it melts .", 3],
+  ["cheese and the crust .", 5],
+  ["cheese and the sauce together .", 3],
+  ["cheese and the sauce .", 3],
+  ["cheese and pepperoni .", 3],
+  ["cheese on top .", 3],
+  ["crust .", 6],
+  ["crust because it is crunchy .", 4],
+  ["crust because it is so crispy .", 3],
+  ["crust when it is crispy .", 3],
+  ["crust with garlic butter .", 3],
+  ["crust and the cheese .", 3],
+  ["sauce .", 4],
+  ["sauce because it is sweet .", 3],
+  ["sauce and the cheese .", 3],
+  ["sauce with fresh basil .", 2],
+  ["toppings .", 3],
+  ["toppings you pick yourself .", 3],
+  ["toppings like pepperoni and mushrooms .", 3],
+  ["toppings like fresh basil .", 2],
+  ["first bite .", 4],
+  ["first bite when it is hot .", 2],
+  ["smell when it comes out of the oven .", 3],
+].map(([text, weight]) => ({ words: text.split(" "), weight }));
 
-const FALLBACK_PREDICTIONS = [
-  { word: "the",  p: 28 },
-  { word: "and",  p: 22 },
-  { word: "a",    p: 18 },
-  { word: "of",   p: 16 },
-  { word: "to",   p: 16 },
-];
-
+// Top 5 guesses for the next word after `words` (the full sentence, including
+// STARTING_WORDS). Percentages are shares of ALL matching endings, so the five
+// shown may add up to a little under 100%. Returns [] once the sentence ends.
 function predictionsFor(words) {
-  const last = words[words.length - 1]?.toLowerCase().replace(/[.,!?;:—]/g, "");
-  return PREDICTIONS[last] || FALLBACK_PREDICTIONS;
+  const added = words.slice(STARTING_WORDS.length);
+  if (added[added.length - 1] === ".") return [];
+
+  const weights = new Map();
+  let total = 0;
+  for (const c of COMPLETIONS) {
+    if (c.words.length <= added.length) continue;
+    if (!added.every((w, i) => c.words[i] === w)) continue;
+    const next = c.words[added.length];
+    weights.set(next, (weights.get(next) || 0) + c.weight);
+    total += c.weight;
+  }
+  return [...weights]
+    .map(([word, w]) => ({ word, p: Math.round((w / total) * 100) }))
+    .sort((x, y) => y.p - x.p)
+    .slice(0, 5);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -366,7 +219,7 @@ function fmtSentenceCount(n) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 5, PROMPT LAB (drag-style stacked instructions)
+// SECTION 5, PROMPT LAB (instructions combined into one answer)
 // ════════════════════════════════════════════════════════════════════════════
 
 const LAB_QUESTIONS = [
@@ -387,6 +240,16 @@ const LAB_QUESTIONS = [
   },
 ];
 
+// Helpers so combined blocks join cleanly into one answer.
+// Lowercase the first letter after a new prefix ("Mamma mia, the sky…"), but
+// leave it alone if the text is already ALL CAPS or starts with "I".
+const lowerFirst = (t) => (/^[A-Z][a-z]/.test(t) ? t[0].toLowerCase() + t.slice(1) : t);
+// Swap whatever punctuation the text ends with ("." "!" "...") for `tail`,
+// so endings never pile up like "moon.... whatever".
+const endWith = (t, tail) => t.replace(/[\s.!?…]+$/, "") + tail;
+// A sentence-ending period followed by a space, but NOT the last dot of "...".
+const SENTENCE_GAP = /(?<!\.)\. /g;
+
 const PERSONA_BLOCKS = [
   {
     id: "pirate",
@@ -395,7 +258,7 @@ const PERSONA_BLOCKS = [
     emoji: "🏴‍☠️",
     transform: (t) =>
       "Arrr, " +
-      t
+      lowerFirst(t)
         .replace(/\bis\b/gi, "be")
         .replace(/\bare\b/gi, "be")
         .replace(/\byou\b/gi, "ye")
@@ -407,7 +270,7 @@ const PERSONA_BLOCKS = [
     label: "Italian Chef",
     emoji: "👨‍🍳",
     transform: (t) =>
-      "Mamma mia, " + t + " Bellissimo, just-a like nonna used to make!",
+      "Mamma mia, " + lowerFirst(t) + " Bellissimo, just-a like nonna used to make!",
   },
   {
     id: "robot",
@@ -415,7 +278,7 @@ const PERSONA_BLOCKS = [
     label: "Robot",
     emoji: "🤖",
     transform: (t) =>
-      "BEEP BOOP, " + t.replace(/\. /g, ". *WHIRR* ") + " END TRANSMISSION.",
+      "BEEP BOOP, " + lowerFirst(t).replace(SENTENCE_GAP, ". *WHIRR* ") + " END TRANSMISSION.",
   },
   {
     id: "kid",
@@ -423,7 +286,7 @@ const PERSONA_BLOCKS = [
     label: "5-year-old",
     emoji: "👶",
     transform: (t) =>
-      "Um, like, " + t.toLowerCase().replace(/\. /g, "... and... ") + " yeah!",
+      "Um, like, " + t.toLowerCase().replace(SENTENCE_GAP, "... and... ") + " yeah!",
   },
   {
     id: "shakespeare",
@@ -432,7 +295,7 @@ const PERSONA_BLOCKS = [
     emoji: "📜",
     transform: (t) =>
       "Hark, " +
-      t
+      lowerFirst(t)
         .replace(/\byou\b/gi, "thou")
         .replace(/\bare\b/gi, "art")
         .replace(/\byour\b/gi, "thy") +
@@ -446,14 +309,14 @@ const TONE_BLOCKS = [
     category: "Tone",
     label: "Excited",
     emoji: "🤩",
-    transform: (t) => t.replace(/\./g, "!") + " SO COOL!!",
+    transform: (t) => t.replace(/(?<!\.)\.(?!\.)/g, "!") + " SO COOL!!",
   },
   {
     id: "bored",
     category: "Tone",
     label: "Bored",
     emoji: "😴",
-    transform: (t) => t + "... whatever.",
+    transform: (t) => endWith(t, "... whatever."),
   },
   {
     id: "friendly",
@@ -461,7 +324,7 @@ const TONE_BLOCKS = [
     label: "Friendly",
     emoji: "😊",
     transform: (t) =>
-      "Hey friend, " + t.charAt(0).toLowerCase() + t.slice(1) + " Hope that helps!",
+      "Hey friend, " + lowerFirst(t) + " Hope that helps!",
   },
   {
     id: "grumpy",
@@ -469,7 +332,7 @@ const TONE_BLOCKS = [
     label: "Grumpy",
     emoji: "😤",
     transform: (t) =>
-      "Look, " + t.charAt(0).toLowerCase() + t.slice(1) + " Now leave me alone.",
+      "Look, " + lowerFirst(t) + " Now leave me alone.",
   },
 ];
 
@@ -479,6 +342,7 @@ const CONSTRAINT_BLOCKS = [
     category: "Constraint",
     label: "One sentence only",
     emoji: "1️⃣",
+    shortens: true,
     transform: (t) => {
       const m = t.match(/^[^.!?]*[.!?]/);
       return m ? m[0] : t;
@@ -497,28 +361,37 @@ const CONSTRAINT_BLOCKS = [
     label: "Add emojis",
     emoji: "✨",
     transform: (t) =>
-      t.replace(/\. /g, ". ✨ ").replace(/! /g, "! 🎉 ").replace(/\? /g, "? 🤔 "),
+      t.replace(SENTENCE_GAP, ". ✨ ").replace(/! /g, "! 🎉 ").replace(/\? /g, "? 🤔 "),
   },
   {
     id: "rhyme",
     category: "Constraint",
     label: "Make it rhyme",
     emoji: "🎵",
-    transform: (t) => t + " ...and that's the rhyme that fits the time.",
+    transform: (t) => endWith(t, "... and that's the rhyme that fits the time."),
   },
   {
     id: "short",
     category: "Constraint",
     label: "Keep it short",
     emoji: "✂️",
+    shortens: true,
     transform: (t) => {
       const words = t.split(/\s+/);
-      return words.length > 12 ? words.slice(0, 12).join(" ") + "..." : t;
+      return words.length > 12 ? endWith(words.slice(0, 12).join(" "), "...") : t;
     },
   },
 ];
 
 const ALL_BLOCKS = [...PERSONA_BLOCKS, ...TONE_BLOCKS, ...CONSTRAINT_BLOCKS];
+
+// A real model reads every instruction at once and writes one answer, so the
+// order blocks were picked in must not change the output. Each block therefore
+// has a fixed place: length limits first (so they can't cut off a persona's
+// sign-off), then persona, then tone, then rules covering the finished text
+// (so ALL CAPS really is all caps).
+const blockRank = (b) =>
+  b.shortens ? 0 : b.category === "Persona" ? 1 : b.category === "Tone" ? 2 : 3;
 
 const BLOCK_GROUPS = [
   { name: "Persona",    emoji: "🎭", note: "how the model speaks",  blocks: PERSONA_BLOCKS },
@@ -734,41 +607,62 @@ function Caption({ children }) {
 // ════════════════════════════════════════════════════════════════════════════
 
 function Section1Tokens() {
-  const [text, setText] = useState("I love eating strawberries");
-  const tokens = useMemo(() => tokenize(text), [text]);
-  const chunkCount = tokens.filter((t) => t.kind !== "punct").length;
+  // Default sentence deliberately contains a word that really does split under
+  // GPT-2 (" watermelon" → water + melon), so the section opens on its own
+  // point instead of a row of whole words. " strawberries", despite being the
+  // classic example, is a single token in context.
+  const [text, setText] = useState("I love eating watermelon");
+  // One request carries the sentence plus each word on its own (WITH its
+  // leading space, matching how it appears in the sentence) for the caption.
+  const words = useMemo(
+    () => (text.match(/[A-Za-z']+/g) || []).slice(0, 30),
+    [text]
+  );
+  const { data, error } = useTokenize(
+    GPT2,
+    useMemo(() => [text, ...words.map((w) => " " + w)], [text, words])
+  );
+  const ready = !!data;
+  const tokens = (data && data[TOKENIZER_ID][0]) || [];
+  const chunkCount = tokens.length;
   const sz = sizeLabel(chunkCount);
 
+  // Pick the word in the sentence that broke into the most pieces, so the
+  // caption always points at something visible on screen.
   const caption = useMemo(() => {
-    const words = text.match(/[A-Za-z']+/g) || [];
+    if (!data) return null;
+    const perWord = data[TOKENIZER_ID].slice(1);
     let best = null;
-    let bestParts = 0;
-    for (const w of words) {
-      const parts = chunksFor(w);
-      if (parts.length > bestParts) {
-        bestParts = parts.length;
+    let bestParts = [];
+    words.forEach((w, i) => {
+      const parts = perWord[i] || [];
+      if (parts.length > bestParts.length) {
+        bestParts = parts;
         best = w;
       }
-    }
-    if (best && bestParts > 1) {
-      const parts = chunksFor(best);
+    });
+
+    if (best && bestParts.length > 1) {
       return (
         <>
-          See how <strong>"{best}"</strong> became {bestParts} chunks (
-          <span className="font-mono text-accent-deep">{parts.join(" + ")}</span>
-          )? The model never sees a whole word, it sees these pieces. Try
-          typing other long words like "unbelievable" or "pineapple."
+          See how <strong>"{best}"</strong> became {bestParts.length} chunks (
+          <span className="font-mono text-accent-deep">
+            {bestParts.map((t) => t.text.replace(/^ /, "")).join(" + ")}
+          </span>
+          )? The model never sees a whole word, it sees these pieces, and they
+          are not syllables. Try "hippopotamus" or "grasshopper."
         </>
       );
     }
     return (
       <>
-        Most short words stay whole. Longer ones get split into pieces. Try
-        typing <strong>"strawberries"</strong> or <strong>"unbelievable"</strong>{" "}
-        to see chunks appear.
+        Every word here was common enough to survive as a single chunk. Longer
+        or rarer words get broken up. Try{" "}
+        <strong>"hippopotamus"</strong> or <strong>"grasshopper"</strong> to see
+        chunks appear.
       </>
     );
-  }, [text]);
+  }, [data, words]);
 
   return (
     <SectionCard
@@ -776,7 +670,7 @@ function Section1Tokens() {
       number={1}
       eyebrow="how it reads"
       title="It reads in chunks, not words"
-      intro="Before ChatGPT can do anything with your message, it splits text into little pieces called tokens. Watch this happen below."
+      intro="Before ChatGPT can do anything with your message, it splits text into little pieces called tokens. Everything below runs the real GPT-2 tokenizer, live."
     >
       <SplittingDemo />
 
@@ -788,7 +682,7 @@ function Section1Tokens() {
         value={text}
         onChange={(e) => setText(e.target.value)}
         className="w-full bg-white border-2 border-amber-200 focus:border-accent rounded-2xl px-4 py-3 text-lg text-stone-900 outline-none transition"
-        placeholder="Try a long word like 'unbelievable'"
+        placeholder="Try a long word like 'hippopotamus'"
       />
 
       {/* Live size badge */}
@@ -806,29 +700,44 @@ function Section1Tokens() {
 
       {/* Chunks, each pops in with a staggered "split" animation */}
       <div className="mt-5 flex flex-wrap gap-2 min-h-[3rem] items-center">
-        {tokens.length === 0 && (
+        {error && (
+          <span className="text-rose-600 text-sm">
+            Couldn't reach the tokenizer: {error}
+          </span>
+        )}
+        {!error && !ready && (
+          <span className="text-stone-400 italic">loading the tokenizer…</span>
+        )}
+        {!error && ready && tokens.length === 0 && (
           <span className="text-stone-400 italic">…your chunks will appear here</span>
         )}
         {tokens.map((t, i) => {
-          if (t.kind === "punct") {
-            return (
-              <span key={`p-${i}-${t.text}`} className="text-stone-500 font-mono text-lg">
-                {t.text}
-              </span>
-            );
-          }
           const color = CHUNK_PALETTE[i % CHUNK_PALETTE.length];
+          // A leading space is part of the token. Show it as "·" so the chunks
+          // stay readable but the space is never silently dropped.
+          const leading = t.text.startsWith(" ");
+          const body = t.text.replace(/^ /, "");
           return (
             <span
-              key={`${i}-${t.text}`}
+              key={`${i}-${t.id}`}
+              title={`token id ${t.id}`}
               className={`inline-block px-3 py-1.5 rounded-xl border font-mono text-base shadow-sm ${color} animate-splitPop`}
               style={{ animationDelay: `${i * 45}ms` }}
             >
-              {t.text}
+              {leading && <span className="opacity-40">·</span>}
+              {body || "·"}
             </span>
           );
         })}
       </div>
+
+      {tokens.length > 0 && (
+        <p className="mt-3 text-xs text-stone-500 italic">
+          A "·" means the chunk starts with a space. The space is part of the
+          token, which is why "apples" on its own splits into two chunks but
+          " apples" inside a sentence is only one.
+        </p>
+      )}
 
       <Caption>{caption}</Caption>
     </SectionCard>
@@ -837,6 +746,11 @@ function Section1Tokens() {
 
 // Auto-cycling demo: shows a long word as ONE intact word, then visibly
 // splitting into colored chunks (gap opens, padding grows, colors fade in).
+// The chunks come from the same live tokenizer the input box below uses, so
+// the two halves of this section can never disagree about the same word.
+// All demo words are tokenized in one request, once.
+const DEMO_TEXTS = DEMO_WORDS.map((w) => " " + w);
+
 function SplittingDemo() {
   const [wordIdx, setWordIdx] = useState(0);
 
@@ -848,18 +762,35 @@ function SplittingDemo() {
     return () => clearTimeout(t);
   }, [wordIdx]);
 
-  const word = DEMO_WORDS[wordIdx];
+  const whole = DEMO_WORDS[wordIdx];
+  // Encoded with a leading space, the way the word actually appears inside a
+  // sentence — otherwise this demo and the input box below would disagree
+  // about the same word (" pineapple" is one token, "pineapple" is two).
+  const { data } = useTokenize(GPT2, DEMO_TEXTS);
+  const chunks = useMemo(
+    () =>
+      ((data && data[TOKENIZER_ID][wordIdx]) || []).map((t) =>
+        t.text.replace(/^ /, "")
+      ),
+    [data, wordIdx]
+  );
 
   return (
     <div className="bg-white rounded-2xl border-2 border-amber-300 p-5 sm:p-6 mb-5 shadow-sm">
       <div className="text-xs uppercase tracking-wider text-stone-500 mb-4 text-center">
         ✂️ Watch how the model splits a long word
       </div>
-      <DemoWord key={word.whole} word={word} />
+      {chunks.length === 0 ? (
+        <div className="text-center text-stone-400 italic py-8">
+          loading the tokenizer…
+        </div>
+      ) : (
+        <DemoWord key={whole} whole={whole} chunks={chunks} />
+      )}
       <div className="mt-3 flex justify-center gap-1.5">
-        {DEMO_WORDS.map((_, i) => (
+        {DEMO_WORDS.map((w, i) => (
           <span
-            key={i}
+            key={w}
             className={`h-1.5 rounded-full transition-all duration-300 ${
               i === wordIdx ? "w-6 bg-accent" : "w-1.5 bg-stone-300"
             }`}
@@ -870,7 +801,7 @@ function SplittingDemo() {
   );
 }
 
-function DemoWord({ word }) {
+function DemoWord({ whole, chunks }) {
   const [phase, setPhase] = useState("intact"); // "intact" | "split"
 
   useEffect(() => {
@@ -879,6 +810,9 @@ function DemoWord({ word }) {
   }, []);
 
   const isSplit = phase === "split";
+  // Some long words are a single token. That is the most useful case in the
+  // whole cycle, so it gets its own line rather than a broken "1 chunks".
+  const single = chunks.length === 1;
 
   return (
     <div className="space-y-3">
@@ -886,10 +820,10 @@ function DemoWord({ word }) {
         className="flex justify-center items-center transition-all ease-out duration-700"
         style={{ gap: isSplit ? "10px" : "0px" }}
       >
-        {word.chunks.map((c, i) => {
+        {chunks.map((c, i) => {
           const color = CHUNK_PALETTE[i % CHUNK_PALETTE.length];
           return (
-            <React.Fragment key={`${word.whole}-${i}`}>
+            <React.Fragment key={`${whole}-${i}`}>
               {/* Brief "snip" line at the split point, fades during split */}
               {i > 0 && (
                 <span
@@ -915,14 +849,20 @@ function DemoWord({ word }) {
       </div>
       <div className="text-center text-sm text-stone-600 italic min-h-[1.5em] transition-opacity duration-300">
         {isSplit ? (
-          <>
-            One word to you, but{" "}
-            <strong>{word.chunks.length} chunks</strong> to the model.
-          </>
+          single ? (
+            <>
+              …and this one stays <strong>whole</strong>. Length isn't what
+              decides, familiarity is.
+            </>
+          ) : (
+            <>
+              One word to you, but <strong>{chunks.length} chunks</strong> to
+              the model.
+            </>
+          )
         ) : (
           <>
-            "<span className="font-mono">{word.whole}</span>" looks like one
-            word…
+            "<span className="font-mono">{whole}</span>" looks like one word…
           </>
         )}
       </div>
@@ -934,11 +874,52 @@ function DemoWord({ word }) {
 // SECTION 2, PREDICT (live, hover preview)
 // ════════════════════════════════════════════════════════════════════════════
 
+// The sentence plus a trailing slot: the hovered guess, a "___" blank, or
+// nothing once the sentence has ended. Shared by the visible layer and the
+// invisible height-reserving layer so the two always lay out identically.
+function renderSentence(words, slot, finished, animate) {
+  return (
+    <>
+      {words.map((w, i) => {
+        const isNew = i >= STARTING_WORDS.length;
+        return (
+          <React.Fragment key={`w-${i}-${w}`}>
+            <span
+              className={
+                isNew
+                  ? `inline-block text-accent-deep font-semibold ${animate ? "animate-popUp" : ""}`
+                  : "text-stone-800"
+              }
+            >
+              {w}
+            </span>
+            {i < words.length - 1 && words[i + 1] !== "." ? " " : ""}
+          </React.Fragment>
+        );
+      })}
+      {slot ? (
+        <span
+          className={`${slot === "." ? "" : "ml-2"} text-accent-soft italic transition-opacity duration-200`}
+        >
+          {slot}
+        </span>
+      ) : finished ? null : (
+        <span className="inline-block ml-2 text-stone-300">___</span>
+      )}
+    </>
+  );
+}
+
 function Section2Predict() {
   const [words, setWords] = useState(STARTING_WORDS);
   const [hovered, setHovered] = useState(null);
 
   const preds = useMemo(() => predictionsFor(words), [words]);
+  const finished = preds.length === 0;
+  const longestGuess = preds.reduce(
+    (best, g) => (g.word.length > best.length ? g.word : best),
+    ""
+  );
 
   const pickWord = (w) => setWords((prev) => [...prev, w]);
   const reset = () => setWords(STARTING_WORDS);
@@ -951,32 +932,20 @@ function Section2Predict() {
       title="It guesses the next word, one at a time"
       intro="Hover any guess to see what the sentence would look like. Click to add it, the next round of guesses updates instantly."
     >
-      {/* The growing sentence, new words pop up from below */}
-      <div className="bg-white rounded-2xl border border-teal-200 p-5 text-xl sm:text-2xl leading-relaxed min-h-[4rem]">
-        {words.map((w, i) => {
-          const isNew = i >= STARTING_WORDS.length;
-          return (
-            <React.Fragment key={`w-${i}-${w}`}>
-              <span
-                className={
-                  isNew
-                    ? "inline-block text-accent-deep font-semibold animate-popUp"
-                    : "text-stone-800"
-                }
-              >
-                {w}
-              </span>
-              {i < words.length - 1 ? " " : ""}
-            </React.Fragment>
-          );
-        })}
-        {hovered ? (
-          <span className="ml-2 text-accent-soft italic transition-opacity duration-200">
-            {hovered}
-          </span>
-        ) : (
-          <span className="inline-block ml-2 text-stone-300">___</span>
-        )}
+      {/* The growing sentence, new words pop up from below.
+          Two layers share one grid cell: the visible sentence, and an
+          invisible copy ending in the LONGEST current guess. The invisible one
+          fixes the box height, so hovering a guess can never make the sentence
+          wrap onto a new line. (It used to: the box grew, the bars slid out
+          from under the cursor, hover ended, the box shrank, and the bars
+          shook in a loop and could not be clicked.) */}
+      <div className="grid bg-white rounded-2xl border border-teal-200 p-5 text-xl sm:text-2xl leading-relaxed min-h-[4rem]">
+        <div className="col-start-1 row-start-1">
+          {renderSentence(words, hovered, finished, true)}
+        </div>
+        <div className="col-start-1 row-start-1 invisible" aria-hidden="true">
+          {renderSentence(words, longestGuess.length >= 3 ? longestGuess : "___", finished, false)}
+        </div>
       </div>
 
       {/* Always-visible predictions */}
@@ -994,13 +963,22 @@ function Section2Predict() {
             </button>
           )}
         </div>
+        {finished && (
+          <p className="text-sm text-stone-600 italic">
+            The model picked "." so the sentence is finished. Hit "start over"
+            to build another one.
+          </p>
+        )}
         <div className="space-y-2">
           {preds.map((pred) => {
             const isHovered = hovered === pred.word;
             return (
               <button
                 key={pred.word}
-                onClick={() => pickWord(pred.word)}
+                onClick={() => {
+                  pickWord(pred.word);
+                  setHovered(null);
+                }}
                 onMouseEnter={() => setHovered(pred.word)}
                 onMouseLeave={() => setHovered(null)}
                 onTouchStart={() => setHovered(pred.word)}
@@ -1014,7 +992,7 @@ function Section2Predict() {
                         : "text-stone-800"
                     }`}
                   >
-                    "{pred.word}"
+                    {pred.word === "." ? "\".\" (end)" : `"${pred.word}"`}
                   </div>
                   <div className="flex-1 h-9 bg-white rounded-lg overflow-hidden border border-teal-100 relative">
                     <div
@@ -1023,7 +1001,7 @@ function Section2Predict() {
                           ? "bg-gradient-to-r from-accent-soft to-accent"
                           : "bg-gradient-to-r from-teal-300 to-teal-400"
                       }`}
-                      style={{ width: `${pred.p * 1.8}%` }}
+                      style={{ width: `${Math.min(100, pred.p * 1.8)}%` }}
                     />
                     <span className="absolute right-3 top-1/2 -translate-y-1/2 text-sm font-semibold text-stone-700">
                       {pred.p}%
@@ -1046,8 +1024,9 @@ function Section2Predict() {
         ) : (
           <>
             Notice how the guesses changed? Every word you add shifts what's
-            likely next. That's why sentences hang together, every guess
-            depends on what came before.
+            likely next. Every guess depends on the whole sentence so far,
+            not just the last word, which is why the result reads like
+            something a person would say.
           </>
         )}
       </Caption>
@@ -1351,28 +1330,33 @@ function Section5PromptLab() {
   const question = LAB_QUESTIONS.find((q) => q.id === questionId);
 
   const output = useMemo(() => {
-    let text = question.base;
-    for (const item of stack) {
-      const block = ALL_BLOCKS.find((b) => b.id === item.id);
-      if (block) text = block.transform(text);
-    }
-    return text;
+    return stack
+      .map((item) => ALL_BLOCKS.find((b) => b.id === item.id))
+      .filter(Boolean)
+      .sort((a, b) => blockRank(a) - blockRank(b))
+      .reduce((text, block) => block.transform(text), question.base);
   }, [question, stack]);
 
+  // One block per category (one persona, one tone, one constraint).
+  // Clicking the block that's already chosen removes it; clicking another in
+  // the same category swaps it in.
+  const categoryOf = (id) => ALL_BLOCKS.find((b) => b.id === id)?.category;
   const addBlock = (block) => {
     uidRef.current += 1;
     const newUid = uidRef.current;
-    setStack((s) => [...s, { id: block.id, uid: newUid }]);
-  };
-  const removeAt = (idx) => setStack((s) => s.filter((_, i) => i !== idx));
-  const move = (idx, dir) =>
     setStack((s) => {
-      const j = idx + dir;
-      if (j < 0 || j >= s.length) return s;
+      if (s.some((item) => item.id === block.id)) {
+        return s.filter((item) => item.id !== block.id);
+      }
+      const idx = s.findIndex((item) => categoryOf(item.id) === block.category);
+      if (idx === -1) return [...s, { id: block.id, uid: newUid }];
       const next = [...s];
-      [next[idx], next[j]] = [next[j], next[idx]];
+      next[idx] = { id: block.id, uid: newUid };
       return next;
     });
+  };
+  const selectedIds = new Set(stack.map((item) => item.id));
+  const removeAt = (idx) => setStack((s) => s.filter((_, i) => i !== idx));
   const clear = () => setStack([]);
 
   const stackKey = stack.map((s) => s.uid).join("-");
@@ -1383,7 +1367,7 @@ function Section5PromptLab() {
       number={5}
       eyebrow="now you steer it"
       title="Build a prompt, change how it behaves"
-      intro="Same model, same question. But you're going to stack instructions in front of it. Each block rewrites the answer in order, and the order matters."
+      intro="Same question, different instructions. This one is a simplified simulation, not a live model: the answers are scripted, so you can see exactly what each kind of instruction does."
     >
       {/* Question picker */}
       <div>
@@ -1434,7 +1418,7 @@ function Section5PromptLab() {
               Empty prompt, pick blocks below to start steering the model.
             </div>
           ) : (
-            <ol className="space-y-2">
+            <ul className="space-y-2">
               {stack.map((item, idx) => {
                 const block = ALL_BLOCKS.find((b) => b.id === item.id);
                 if (!block) return null;
@@ -1443,9 +1427,6 @@ function Section5PromptLab() {
                     key={item.uid}
                     className="flex items-center gap-2 bg-sky-50 border border-sky-200 rounded-xl p-2 animate-chunkIn"
                   >
-                    <span className="font-mono text-xs text-stone-400 w-5 text-center">
-                      {idx + 1}
-                    </span>
                     <span className="text-xl">{block.emoji}</span>
                     <span className="flex-1 font-medium text-stone-800">
                       {block.label}
@@ -1453,35 +1434,17 @@ function Section5PromptLab() {
                     <span className="text-[10px] uppercase tracking-wider text-stone-400 hidden sm:inline">
                       {block.category}
                     </span>
-                    <div className="flex gap-1">
-                      <button
-                        onClick={() => move(idx, -1)}
-                        disabled={idx === 0}
-                        className="w-7 h-7 rounded-md text-stone-500 hover:bg-white disabled:opacity-30 disabled:hover:bg-transparent"
-                        title="move up"
-                      >
-                        ↑
-                      </button>
-                      <button
-                        onClick={() => move(idx, 1)}
-                        disabled={idx === stack.length - 1}
-                        className="w-7 h-7 rounded-md text-stone-500 hover:bg-white disabled:opacity-30 disabled:hover:bg-transparent"
-                        title="move down"
-                      >
-                        ↓
-                      </button>
-                      <button
-                        onClick={() => removeAt(idx)}
-                        className="w-7 h-7 rounded-md text-stone-500 hover:bg-rose-100 hover:text-rose-600"
-                        title="remove"
-                      >
-                        ✕
-                      </button>
-                    </div>
+                    <button
+                      onClick={() => removeAt(idx)}
+                      className="w-7 h-7 rounded-md text-stone-500 hover:bg-rose-100 hover:text-rose-600"
+                      title="remove"
+                    >
+                      ✕
+                    </button>
                   </li>
                 );
               })}
-            </ol>
+            </ul>
           )}
         </div>
       </div>
@@ -1489,7 +1452,7 @@ function Section5PromptLab() {
       {/* Palette */}
       <div className="mt-6 space-y-4">
         <div className="text-sm font-semibold text-stone-700">
-          🎨 Click any block to add it
+          🎨 Pick one from each group (click again to remove)
         </div>
         {BLOCK_GROUPS.map((g) => (
           <div key={g.name}>
@@ -1501,17 +1464,29 @@ function Section5PromptLab() {
               </span>
             </div>
             <div className="flex flex-wrap gap-2">
-              {g.blocks.map((b) => (
-                <button
-                  key={b.id}
-                  onClick={() => addBlock(b)}
-                  className="px-3 py-1.5 rounded-xl bg-white border-2 border-sky-200 hover:border-accent hover:bg-amber-50 transition text-sm flex items-center gap-1.5 shadow-sm"
-                >
-                  <span>{b.emoji}</span>
-                  <span className="font-medium text-stone-800">{b.label}</span>
-                  <span className="text-stone-400 font-mono text-xs">＋</span>
-                </button>
-              ))}
+              {g.blocks.map((b) => {
+                const on = selectedIds.has(b.id);
+                return (
+                  <button
+                    key={b.id}
+                    onClick={() => addBlock(b)}
+                    aria-pressed={on}
+                    className={`px-3 py-1.5 rounded-xl border-2 transition text-sm flex items-center gap-1.5 shadow-sm ${
+                      on
+                        ? "bg-amber-50 border-accent"
+                        : "bg-white border-sky-200 hover:border-accent hover:bg-amber-50"
+                    }`}
+                  >
+                    <span>{b.emoji}</span>
+                    <span className="font-medium text-stone-800">{b.label}</span>
+                    <span
+                      className={`font-mono text-xs ${on ? "text-accent-deep" : "text-stone-400"}`}
+                    >
+                      {on ? "✓" : "＋"}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         ))}
@@ -1520,7 +1495,7 @@ function Section5PromptLab() {
       {/* Output */}
       <div className="mt-7">
         <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
-          🤖 Model output (updates live)
+          🤖 Simulated output (scripted, updates live)
         </div>
         <div
           key={`${questionId}-${stackKey}`}
@@ -1538,8 +1513,8 @@ function Section5PromptLab() {
       <Caption>
         {stack.length === 0 ? (
           <>
-            No blocks yet, that's just the model answering plain. Click
-            anything in the palette above to start changing how it talks.
+            No blocks yet, that's the plain answer. Pick blocks above to see
+            how a persona, a tone, or a rule would change it.
           </>
         ) : stack.length === 1 ? (
           <>
@@ -1548,10 +1523,10 @@ function Section5PromptLab() {
           </>
         ) : (
           <>
-            Each block runs <em>top to bottom</em> on the answer above it. Try
-            moving the same block to the start or end with the ↑↓ buttons,
-            you'll often get a different result. That's exactly how real
-            prompts work.
+            A real model doesn't work through your instructions one at a time.
+            It reads them all at once and writes one answer that tries to
+            follow them together, so this demo gives the same answer whichever
+            block you picked first.
           </>
         )}
       </Caption>
@@ -1560,7 +1535,7 @@ function Section5PromptLab() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SECTION 6, UNDER THE HOOD (real HuggingFace models in the browser)
+// SECTION 6, UNDER THE HOOD (real HuggingFace models, run by the backend)
 // ════════════════════════════════════════════════════════════════════════════
 
 // `dtype` keeps each model in a quantized variant so it stays in budget for
@@ -1591,8 +1566,12 @@ const HF_MODELS = [
     note: "Best quality here. Slow first download but speaks like a real assistant.",
     chat: true,
     dtype: "q4f16",
+    // ~1 GB of memory while running. Flagged so low-end devices get a warning
+    // and the preload skips it by default (see src/deviceProfile.js).
+    heavy: true,
   },
 ];
+const HF_MODEL_IDS = HF_MODELS.map((m) => m.id);
 
 const HF_MODEL_BY_ID = Object.fromEntries(HF_MODELS.map((m) => [m.id, m]));
 
@@ -1879,6 +1858,9 @@ function Section6UnderTheHood() {
   const [tokenCount, setTokenCount] = useState(0);
   const [tps, setTps] = useState(0);
   const [error, setError] = useState(null);
+  // Why the last run ended: "length" (hit max new tokens), "eos" (the model
+  // chose to stop), "stopped" (user pressed Stop), or null while running.
+  const [stopReason, setStopReason] = useState(null);
 
   // Under-the-hood visualization state
   const [lastToken, setLastToken] = useState(""); // text the model just emitted
@@ -1909,6 +1891,7 @@ function Section6UnderTheHood() {
 
   const handleGenerate = async () => {
     setError(null);
+    setStopReason(null);
     setOutput("");
     setTokenCount(0);
     setTps(0);
@@ -1959,6 +1942,8 @@ function Section6UnderTheHood() {
             const pct = Math.round(p.progress ?? 0);
             setProgress(pct);
             setProgressLabel(`downloading ${p.file}, ${pct}%`);
+          } else if (p.status === "queued") {
+            setProgressLabel(`server busy, you are #${p.position} in line…`);
           }
         },
         onReady: (msg) => {
@@ -1990,7 +1975,8 @@ function Section6UnderTheHood() {
     runRef.current = run;
 
     try {
-      await run.promise;
+      const result = await run.promise;
+      if (!cancelRef.current) setStopReason(result?.stopReason || null);
     } catch (err) {
       if (!cancelRef.current) {
         console.error(err);
@@ -2005,7 +1991,17 @@ function Section6UnderTheHood() {
     cancelRef.current = true;
     if (runRef.current) runRef.current.cancel();
     setStatus("idle");
+    setStopReason("stopped");
   };
+
+  // When the run was cut off by the token limit, split off the unfinished
+  // last sentence so it can be shown faded with a note, instead of the output
+  // just ending on a dangling word like "they'd".
+  const cutOff = stopReason === "length" && status === "idle";
+  const { whole: outputWhole, tail: outputTail } = useMemo(
+    () => (cutOff ? splitUnfinished(output) : { whole: output, tail: "" }),
+    [cutOff, output]
+  );
 
   const isBusy = status !== "idle";
 
@@ -2014,8 +2010,8 @@ function Section6UnderTheHood() {
       tint="bg-stone-100 border-stone-300"
       number={11}
       eyebrow="the real thing"
-      title="Run a real model, right here in your browser"
-      intro="Everything above was a friendly simulation. This tab actually downloads a HuggingFace model into your browser and runs it locally. Pick a model, tweak the knobs, hit generate. No server, no API key, your laptop does the math."
+      title="Run a real model, live"
+      intro="Everything above was a friendly simulation. This tab runs a real HuggingFace model on our server and streams its words back to you as it writes. Pick a model, tweak the knobs, hit generate. Nothing is downloaded to your device."
     >
       {/* Model picker */}
       <div>
@@ -2049,14 +2045,18 @@ function Section6UnderTheHood() {
                     {m.chat ? "chat-tuned" : "raw completion"}
                   </span>
                   {cached && <span className="text-violet-600">cached</span>}
+                  {isRisky(m) && (
+                    <span className="text-red-600">⚠ heavy for this device</span>
+                  )}
                 </div>
               </button>
             );
           })}
         </div>
         <p className="text-xs text-stone-500 mt-2 italic">
-          First time you pick a model, it downloads (one-time per model). After that it's cached in your browser.
+          The first time a model is used after the server starts it takes a moment to load. After that it stays ready.
         </p>
+        <DeviceNote model={model} />
       </div>
 
       {/* Tokenizer comparison, same text, different tokenizers */}
@@ -2214,7 +2214,15 @@ function Section6UnderTheHood() {
             <p className="text-stone-800 text-base leading-relaxed whitespace-pre-wrap">
               <span className="text-stone-400 italic">{prompt}</span>
               <span> </span>
-              <span>{output}</span>
+              <span>{outputWhole}</span>
+              {outputTail && (
+                <span
+                  className="text-stone-400"
+                  title="Unfinished: the token limit was reached mid-sentence"
+                >
+                  {outputTail}…
+                </span>
+              )}
               {status === "generating" && (
                 <span className="inline-block w-2 h-5 ml-0.5 bg-accent align-middle animate-pulse" />
               )}
@@ -2225,6 +2233,22 @@ function Section6UnderTheHood() {
             </p>
           )}
         </div>
+        {!error && output && status === "idle" && stopReason && (
+          <p className="mt-2 text-xs text-stone-500 leading-snug">
+            {stopReason === "length" ? (
+              <>
+                ✂️ Cut off at the <strong>{maxNewTokens}-token limit</strong>{" "}
+                (Max new tokens). The model doesn't plan ahead to finish its
+                sentence, it just gets stopped, so the faded part is unfinished.
+                Raise the limit for longer answers.
+              </>
+            ) : stopReason === "eos" ? (
+              <>✅ The model chose to stop here on its own (it predicted an end-of-text token).</>
+            ) : (
+              <>⏹ You stopped it.</>
+            )}
+          </p>
+        )}
       </div>
 
       {/* Token history, click any generated token to see its alternatives */}
@@ -2833,41 +2857,11 @@ function SamplingMathPanel({ snapshot, chosen }) {
   );
 }
 
-// Tokenizer cache, keyed by model id. Tokenizers are tiny (~few MB) so we
-// happily download all four on first use of this panel.
-const tokenizerCache = {};
-
 function TokenizerCompare({ models }) {
   const [text, setText] = useState("I love eating strawberries.");
-  const [tokenizers, setTokenizers] = useState({}); // id → tokenizer
-  const [loading, setLoading] = useState({}); // id → bool
-  const [errors, setErrors] = useState({}); // id → message
-
-  // Lazy-load each tokenizer in parallel on mount.
-  useEffect(() => {
-    let cancelled = false;
-    models.forEach(async (m) => {
-      if (tokenizerCache[m.id] || loading[m.id]) return;
-      setLoading((s) => ({ ...s, [m.id]: true }));
-      try {
-        const tk = await AutoTokenizer.from_pretrained(m.id);
-        tokenizerCache[m.id] = tk;
-        if (!cancelled) setTokenizers((t) => ({ ...t, [m.id]: tk }));
-      } catch (e) {
-        console.error(e);
-        if (!cancelled)
-          setErrors((er) => ({ ...er, [m.id]: e?.message || String(e) }));
-      } finally {
-        if (!cancelled) setLoading((s) => ({ ...s, [m.id]: false }));
-      }
-    });
-    // Pre-populate from cache for instant render on remount
-    setTokenizers((t) => ({ ...t, ...tokenizerCache }));
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const ids = useMemo(() => models.map((m) => m.id), [models]);
+  const texts = useMemo(() => [text], [text]);
+  const { data, error, loading } = useTokenize(ids, texts);
 
   return (
     <div className="bg-white rounded-2xl border-2 border-stone-200 p-4">
@@ -2880,26 +2874,24 @@ function TokenizerCompare({ models }) {
       />
       <div className="space-y-2">
         {models.map((m) => {
-          const tk = tokenizers[m.id];
-          const err = errors[m.id];
-          const isLoading = loading[m.id];
+          const tokens = data && data[m.id] ? data[m.id][0] : null;
           return (
             <div key={m.id} className="border-t border-stone-100 pt-2">
               <div className="flex items-baseline justify-between mb-1.5 gap-2">
                 <span className="font-semibold text-stone-800 text-sm">
                   {m.label}
                 </span>
-                {tk ? (
-                  <TokenCountChip text={text} tokenizer={tk} />
-                ) : isLoading ? (
-                  <span className="text-xs text-stone-400 italic">loading tokenizer…</span>
-                ) : err ? (
-                  <span className="text-xs text-rose-600 italic truncate max-w-[60%]" title={err}>
+                {tokens ? (
+                  <TokenCountChip count={tokens.length} />
+                ) : error ? (
+                  <span className="text-xs text-rose-600 italic truncate max-w-[60%]" title={error}>
                     failed
                   </span>
+                ) : loading ? (
+                  <span className="text-xs text-stone-400 italic">loading tokenizer…</span>
                 ) : null}
               </div>
-              {tk && <TokenizedText text={text} tokenizer={tk} />}
+              {tokens && <TokenizedText tokens={tokens} />}
             </div>
           );
         })}
@@ -2912,16 +2904,7 @@ function TokenizerCompare({ models }) {
   );
 }
 
-function TokenCountChip({ text, tokenizer }) {
-  const count = useMemo(() => {
-    if (!text) return 0;
-    try {
-      const enc = tokenizer.encode(text, { add_special_tokens: false });
-      return enc.length;
-    } catch {
-      return 0;
-    }
-  }, [text, tokenizer]);
+function TokenCountChip({ count }) {
   return (
     <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-stone-100 text-stone-700 border border-stone-200">
       {count} tokens
@@ -2929,16 +2912,7 @@ function TokenCountChip({ text, tokenizer }) {
   );
 }
 
-function TokenizedText({ text, tokenizer }) {
-  const tokens = useMemo(() => {
-    if (!text) return [];
-    try {
-      const ids = tokenizer.encode(text, { add_special_tokens: false });
-      return ids.map((id) => ({ id, text: tokenizer.decode([id]) }));
-    } catch {
-      return [];
-    }
-  }, [text, tokenizer]);
+function TokenizedText({ tokens }) {
   if (tokens.length === 0) {
     return <div className="text-xs text-stone-400 italic">…</div>;
   }
@@ -2992,6 +2966,28 @@ function toneBar(tone, chosen) {
 // reached through the llm.* client. The main thread keeps no model objects —
 // only lightweight tokenizers for the live token-count demos below.
 
+// Small status line: how models will run on this device, plus a warning when
+// the selected model is too heavy for it.
+function DeviceNote({ model }) {
+  return (
+    <div className="mt-2 text-xs text-stone-500 space-y-1">
+      <div>🖥️ This device: {describeDevice()}.</div>
+      {localCaution() && (
+        <div className="text-amber-700">
+          Looks like a lighter device ({device.reasons.join(", ")}). The small
+          models are the best fit here.
+        </div>
+      )}
+      {isRisky(model) && (
+        <div className="text-red-600">
+          ⚠ {model.label} needs about 1 GB of memory and may be very slow or
+          crash the tab on this device. Try DistilGPT-2 or SmolLM2 first.
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // PRELOAD ALL MODELS — warms the service-worker cache so every model is on
 // disk for future loads. Click once, walk away.
@@ -3003,6 +2999,7 @@ const PRELOAD_TARGETS = [
     label: m.label,
     size: m.size,
     kind: "pipeline",
+    heavy: !!m.heavy,
   })),
   {
     id: "Xenova/distilbert-base-uncased-finetuned-sst-2-english",
@@ -3014,28 +3011,15 @@ const PRELOAD_TARGETS = [
 ];
 
 function isPreloadCached(t) {
-  // "Loaded into the worker this session." The persistent SW-cache check
-  // (isInSwCache) covers prior sessions.
+  // Already loaded on the server (from /api/health or an earlier request).
   return llm.isLoaded(t.id);
-}
-
-// Check the Service Worker's cache for whether a model's weights have been
-// downloaded in a prior session. Looks for any cached entry whose URL contains
-// the model id, which is the path segment HF uses for every artifact.
-async function isInSwCache(modelId) {
-  if (typeof caches === "undefined") return false;
-  try {
-    const cache = await caches.open("hf-models-v2");
-    const requests = await cache.keys();
-    return requests.some((r) => r.url.includes(`/${modelId}/`));
-  } catch {
-    return false;
-  }
 }
 
 function PreloadAllModels() {
   const [open, setOpen] = useState(false);
   const [running, setRunning] = useState(false);
+  // Light devices skip the heavy model unless the user opts in.
+  const [includeHeavy, setIncludeHeavy] = useState(!localCaution());
   const [statuses, setStatuses] = useState(() =>
     PRELOAD_TARGETS.map((t) => ({
       id: t.id,
@@ -3047,24 +3031,20 @@ function PreloadAllModels() {
     }))
   );
 
-  // On mount, check the persistent SW cache for any models already on disk
-  // from a previous session so the UI reflects them as "cached" without
-  // needing the user to click Preload again.
+  // Once the server's health check answers, mark the models it already has
+  // loaded as ready, so nobody clicks Preload for nothing.
   useEffect(() => {
     let cancelled = false;
-    (async () => {
-      const results = await Promise.all(
-        PRELOAD_TARGETS.map((t) => isInSwCache(t.id))
-      );
+    llm.serverStatus.then(() => {
       if (cancelled) return;
       setStatuses((prev) =>
         prev.map((s, i) =>
-          results[i] && s.state !== "done"
+          isPreloadCached(PRELOAD_TARGETS[i]) && s.state !== "done"
             ? { ...s, state: "done", pct: 100 }
             : s
         )
       );
-    })();
+    });
     return () => {
       cancelled = true;
     };
@@ -3083,6 +3063,7 @@ function PreloadAllModels() {
     setRunning(true);
     for (let i = 0; i < PRELOAD_TARGETS.length; i++) {
       const t = PRELOAD_TARGETS[i];
+      if (t.heavy && !includeHeavy) continue;
       if (isPreloadCached(t)) {
         updateOne(i, { state: "done", pct: 100 });
         continue;
@@ -3111,7 +3092,9 @@ function PreloadAllModels() {
     setRunning(false);
   };
 
-  const allDone = statuses.every((s) => s.state === "done");
+  const allDone = statuses.every(
+    (s, i) => s.state === "done" || (PRELOAD_TARGETS[i].heavy && !includeHeavy)
+  );
 
   return (
     <div className="max-w-3xl mx-auto px-4 sm:px-6 pb-4">
@@ -3133,9 +3116,27 @@ function PreloadAllModels() {
         {open && (
           <div className="px-4 pb-4 space-y-3 text-sm">
             <p className="text-xs text-stone-500">
-              Downloads every model once so they're cached for all future
-              sessions. Safe to leave running in the background.
+              {llm.usingServer()
+                ? "Loads every model on the server ahead of time so the first run in each section starts instantly."
+                : "Downloads every model once so they're cached for all future sessions. Safe to leave running in the background."}
+              {!llm.usingServer() && (device.mobile || device.saveData) &&
+                " On a phone or data saver, this can use several hundred MB of data."}
             </p>
+            {PRELOAD_TARGETS.some((t) => t.heavy) && (
+              <label className="flex items-center gap-2 text-xs text-stone-600">
+                <input
+                  type="checkbox"
+                  checked={includeHeavy}
+                  disabled={running}
+                  onChange={(e) => setIncludeHeavy(e.target.checked)}
+                />
+                Include large models (
+                {PRELOAD_TARGETS.filter((t) => t.heavy).map((t) => t.label).join(", ")})
+                {localCaution() && (
+                  <span className="text-amber-700">, not recommended on this device</span>
+                )}
+              </label>
+            )}
             <button
               onClick={run}
               disabled={running || allDone}
@@ -3152,7 +3153,7 @@ function PreloadAllModels() {
                 : "Start preload"}
             </button>
             <ul className="space-y-2">
-              {statuses.map((s) => (
+              {statuses.map((s, i) => (
                 <li key={s.id} className="text-xs">
                   <div className="flex items-center justify-between">
                     <span className="font-medium text-stone-700">
@@ -3178,6 +3179,8 @@ function PreloadAllModels() {
                         ? "error"
                         : s.state === "loading"
                         ? `${s.pct}%`
+                        : PRELOAD_TARGETS[i].heavy && !includeHeavy
+                        ? "skipped"
                         : "queued"}
                     </span>
                   </div>
@@ -3281,6 +3284,8 @@ function Section7ModelRace() {
               progress: pct,
               progressLabel: `downloading ${p.file}, ${pct}%`,
             }));
+          } else if (p.status === "queued") {
+            setState((s) => ({ ...s, progressLabel: `server busy, you are #${p.position} in line…` }));
           }
         },
         onReady: () => {
@@ -3477,7 +3482,7 @@ function ModelChooser({ label, modelIdx, setModelIdx, disabled }) {
       >
         {HF_MODELS.map((mm, i) => (
           <option key={mm.id} value={i}>
-            {mm.label} ({mm.size})
+            {mm.label} ({mm.size}){isRisky(mm) ? " ⚠ heavy" : ""}
           </option>
         ))}
       </select>
@@ -3498,6 +3503,11 @@ function ModelChooser({ label, modelIdx, setModelIdx, disabled }) {
         )}
       </div>
       <p className="mt-1.5 text-xs text-stone-600 leading-snug">{m.note}</p>
+      {isRisky(m) && (
+        <p className="mt-1 text-xs text-red-600 leading-snug">
+          ⚠ This model may be very slow or crash the tab on this device.
+        </p>
+      )}
     </div>
   );
 }
@@ -3693,6 +3703,8 @@ function Section8BiasMuseum() {
               const pct = Math.round(p.progress ?? 0);
               setProgress(pct);
               setProgressLabel(`downloading ${p.file}, ${pct}%`);
+            } else if (p.status === "queued") {
+              setProgressLabel(`server busy, you are #${p.position} in line…`);
             }
           },
           onReady: () => setStatus("running"),
@@ -3988,6 +4000,8 @@ function Section9HallucinationLab() {
             const pct = Math.round(p.progress ?? 0);
             setProgress(pct);
             setProgressLabel(`downloading ${p.file}, ${pct}%`);
+          } else if (p.status === "queued") {
+            setProgressLabel(`server busy, you are #${p.position} in line…`);
           }
         },
         onReady: () => {
@@ -4439,12 +4453,21 @@ async function translateText(text, targetCode, signal) {
   return out;
 }
 
+// Split generated text into the part that ends on a finished sentence and the
+// unfinished tail after it. If no sentence has ended yet, everything is tail.
+function splitUnfinished(text) {
+  const re = /[.!?…]["'”’)\]]*(?=\s|$)/g;
+  let end = -1;
+  let m;
+  while ((m = re.exec(text))) end = m.index + m[0].length;
+  if (end === text.length) return { whole: text, tail: "" };
+  if (end === -1) return { whole: "", tail: text };
+  return { whole: text.slice(0, end), tail: text.slice(end) };
+}
+
 function Section10MultilingualTokens() {
   const [activeId, setActiveId] = useState("en");
   const [text, setText] = useState(LANGUAGE_SAMPLES[0].text);
-  const [tokenizers, setTokenizers] = useState({});
-  const [tkLoading, setTkLoading] = useState({});
-  const [tkError, setTkError] = useState({});
   const [translating, setTranslating] = useState(false);
   const [translateError, setTranslateError] = useState(null);
   const translateReqRef = useRef(0);
@@ -4455,29 +4478,10 @@ function Section10MultilingualTokens() {
   const activeSample = LANGUAGE_SAMPLES.find((s) => s.id === activeId);
   const isCustom = !!activeSample && text !== activeSample.text;
 
-  useEffect(() => {
-    let cancelled = false;
-    HF_MODELS.forEach(async (m) => {
-      if (tokenizerCache[m.id]) return;
-      setTkLoading((s) => ({ ...s, [m.id]: true }));
-      try {
-        const tk = await AutoTokenizer.from_pretrained(m.id);
-        tokenizerCache[m.id] = tk;
-        if (!cancelled) setTokenizers((t) => ({ ...t, [m.id]: tk }));
-      } catch (e) {
-        console.error(e);
-        if (!cancelled)
-          setTkError((er) => ({ ...er, [m.id]: e?.message || String(e) }));
-      } finally {
-        if (!cancelled) setTkLoading((s) => ({ ...s, [m.id]: false }));
-      }
-    });
-    setTokenizers((t) => ({ ...t, ...tokenizerCache }));
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const { data: tkData, error: tkErr, loading: tkLoad } = useTokenize(
+    HF_MODEL_IDS,
+    useMemo(() => [text], [text])
+  );
 
   async function pickSample(s) {
     setActiveId(s.id);
@@ -4522,16 +4526,10 @@ function Section10MultilingualTokens() {
   const tokenCounts = useMemo(() => {
     const out = {};
     for (const m of HF_MODELS) {
-      const tk = tokenizers[m.id];
-      if (!tk) continue;
-      try {
-        out[m.id] = tk.encode(text, { add_special_tokens: false }).length;
-      } catch {
-        out[m.id] = null;
-      }
+      if (tkData && tkData[m.id]) out[m.id] = tkData[m.id][0].length;
     }
     return out;
-  }, [text, tokenizers]);
+  }, [tkData]);
 
   const allCounts = Object.values(tokenCounts).filter(
     (n) => typeof n === "number"
@@ -4642,8 +4640,8 @@ function Section10MultilingualTokens() {
         <div className="space-y-2.5">
           {HF_MODELS.map((m) => {
             const count = tokenCounts[m.id];
-            const loading = tkLoading[m.id];
-            const err = tkError[m.id];
+            const loading = tkLoad;
+            const err = tkErr;
             if (count == null) {
               return (
                 <div
@@ -4689,12 +4687,55 @@ function Section10MultilingualTokens() {
             💸 Why this matters
           </div>
           <p>
-            APIs charge per token. If the same sentence is{" "}
-            <span className="font-mono">10</span> tokens in English and{" "}
-            <span className="font-mono">40</span> in Hindi, the Hindi user pays
-            4x more for identical output, and waits 4x longer. The newer
-            multilingual tokenizers (Qwen, SmolLM2) close this gap a lot, but
-            older English-first tokenizers (GPT-2, DistilGPT-2) have not.
+            APIs charge per token. The sample sentence is{" "}
+            <span className="font-mono">11</span> tokens in English but{" "}
+            <span className="font-mono">100</span> in Hindi on DistilGPT-2, so
+            the Hindi user pays about 9x more for the same meaning, and waits
+            longer. Qwen's tokenizer cuts that Hindi count to{" "}
+            <span className="font-mono">58</span>; SmolLM2's barely helps (
+            <span className="font-mono">72</span>).
+          </p>
+        </div>
+
+        {/* Measured with the real tokenizers (transformers.js), Nov 2026. If
+            HF_MODELS changes, re-check these splits before keeping them. */}
+        <div className="mt-4 pt-4 border-t border-stone-100 text-sm text-stone-700 leading-relaxed">
+          <div className="font-semibold text-stone-900 mb-1">
+            🔍 Why do the models give different counts?
+          </div>
+          <p>
+            Each model has its <em>own</em> tokenizer, a fixed vocabulary of
+            text pieces learned from its training data. Pieces that showed up
+            often become single tokens; anything rare is left in small
+            fragments, down to raw bytes. So the count depends on what each
+            model read:
+          </p>
+          <ul className="mt-2 space-y-1 list-disc pl-5">
+            <li>
+              <strong>DistilGPT-2</strong> (~50k pieces, English web text).
+              Hindi and Chinese barely appeared, so their characters are split
+              into raw bytes, about 3 tokens per character.
+            </li>
+            <li>
+              <strong>SmolLM2</strong> (~49k pieces, mostly English). Newer,
+              but its vocabulary is just as small and English-focused, so it
+              is only a little better.
+            </li>
+            <li>
+              <strong>Qwen2.5</strong> (~151k pieces, lots of Chinese and
+              other languages). A vocabulary 3x bigger has room for whole
+              foreign word pieces.
+            </li>
+          </ul>
+          <p className="mt-2">
+            Example, Russian <span className="font-mono">клубнику</span>{" "}
+            ("strawberries"): DistilGPT-2 needs{" "}
+            <span className="font-mono">10</span> tokens, SmolLM2{" "}
+            <span className="font-mono">7</span>, Qwen just{" "}
+            <span className="font-mono">3</span> (
+            <span className="font-mono">клуб · ни · ку</span>). In English,
+            all three keep <span className="font-mono">strawberries</span> as
+            one token, which is why English counts match across models.
           </p>
         </div>
       </div>
@@ -4760,6 +4801,9 @@ function Section11SentimentNet() {
   // Decision parameters applied AFTER the model — change live without re-running.
   const [params, setParams] = useState(DEFAULT_DECISION_PARAMS);
   const [animKey, setAnimKey] = useState(0);
+  // Text of the last successful Analyze, so re-running the SAME sentence can
+  // keep the dials where the user put them.
+  const analyzedText = useRef(null);
 
   async function analyze() {
     if (!text.trim()) return;
@@ -4778,6 +4822,8 @@ function Section11SentimentNet() {
               const pct = Math.round(p.progress ?? 0);
               setProgress(pct);
               setProgressLabel(`downloading ${p.file}, ${pct}%`);
+            } else if (p.status === "queued") {
+              setProgressLabel(`server busy, you are #${p.position} in line…`);
             }
           },
           onReady: () => setStatus("running"),
@@ -4785,9 +4831,14 @@ function Section11SentimentNet() {
       ).promise;
 
       setRawResult(result); // { tokens, rawLogits, labels }
-      // Start each new sentence from neutral dials — otherwise a big bias left
-      // over from a confident sentence would silently pre-flip a softer one.
-      setParams(DEFAULT_DECISION_PARAMS);
+      // Start each NEW sentence from neutral dials — otherwise a big bias left
+      // over from a confident sentence would silently pre-flip a softer one
+      // (the bias slider's range is scaled per sentence, so a carried-over
+      // value could also sit outside the new range). Re-analyzing the same
+      // sentence keeps your dials; "Reset dials" is always there to clear them.
+      const sameSentence = analyzedText.current === text;
+      analyzedText.current = text;
+      if (!sameSentence) setParams(DEFAULT_DECISION_PARAMS);
       setAnimKey((k) => k + 1);
       setStatus("idle");
     } catch (e) {
@@ -4882,7 +4933,7 @@ function Section11SentimentNet() {
       number={12}
       eyebrow="expert · neural network"
       title="Watch a neural network make a decision"
-      intro="Every Transformer ends the same way: layers crunch your text into numbers, the final layer produces one raw score (logit) per possible answer, and softmax turns those scores into a probability distribution. Here it is live, on a real DistilBERT sentiment classifier running in your browser. Then play with the decision dials below to see how post-processing changes the verdict."
+      intro="Every Transformer ends the same way: layers crunch your text into numbers, the final layer produces one raw score (logit) per possible answer, and softmax turns those scores into a probability distribution. Here it is live, on a real DistilBERT sentiment classifier. Then play with the decision dials below to see how post-processing changes the verdict."
     >
       <div className="text-xs uppercase tracking-wider text-stone-500 mb-2">
         💬 Try a sentence (click to load)
